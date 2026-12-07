@@ -36,5 +36,16 @@
   "runLogs": [],
   "meetingBookings": [],
   "proposals": {},
-  "workspaceSync": {}
+  "workspaceSync": {},
+  "automationSettings": {
+    "dripAutoPrepare": true,
+    "step1DelayDays": 3,
+    "step2DelayDays": 7,
+    "autoStopOnReplyOrBooking": true,
+    "hotTriggerEnabled": true,
+    "competitorGapEnabled": true,
+    "preCallBriefEnabled": true,
+    "proposalAutoNudgeHours": 48,
+    "lastAutomationCycleAt": "2026-12-07T12:39:55.065Z"
+  }
 }

@@ -13,15 +13,23 @@ import {
   type MeetingBookingRequest,
 } from './server/store.ts';
 import { discoverLiveBusinesses } from './server/liveDiscovery.ts';
-import { generateBusinessAuditReport } from './server/websiteAuditor.ts';
+import {
+  generateBusinessAuditReport,
+  analyzeLocalCompetitors,
+} from './server/websiteAuditor.ts';
 import {
   generateFollowUpEmail,
+  generateHotLeadTriggerContent,
   generateInteractiveProposal,
+  generateOnboardingChecklist,
+  generatePreCallBrief,
+  generateProposalNudge,
   generateSuggestedReply,
 } from './server/automationAi.ts';
 import {
   auditSingleLeadById,
   getRunningScheduleIds,
+  runAutomationCycle,
   runScheduleNow,
   startAutoPilotScheduler,
 } from './server/scheduler.ts';
@@ -29,6 +37,13 @@ import {
 function sanitizeString(val: unknown, maxLen: number): string {
   if (typeof val !== 'string') return '';
   return val.trim().slice(0, maxLen);
+}
+
+function getOriginUrl(req: express.Request): string | undefined {
+  const host = (req.get('x-forwarded-host') || req.get('host') || '').trim();
+  if (!host) return undefined;
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  return `${proto}://${host}`;
 }
 
 async function startServer() {
@@ -47,9 +62,90 @@ async function startServer() {
       meetingBookings: store.meetingBookings,
       proposals: store.proposals,
       workspaceSync: store.workspaceSync,
+      automationSettings: store.automationSettings,
       runningScheduleIds: getRunningScheduleIds(),
       serverTime: new Date().toISOString(),
     });
+  });
+
+  // ==================== Sales Automation Settings & Cycle Trigger ====================
+  app.patch('/api/autopilot/automation-settings', (req, res) => {
+    const store = readStore();
+    const cur = store.automationSettings;
+    const next = {
+      ...cur,
+      dripAutoPrepare:
+        typeof req.body?.dripAutoPrepare === 'boolean'
+          ? req.body.dripAutoPrepare
+          : cur.dripAutoPrepare,
+      step1DelayDays:
+        req.body?.step1DelayDays !== undefined
+          ? Math.max(1, Math.min(14, Math.floor(Number(req.body.step1DelayDays) || cur.step1DelayDays)))
+          : cur.step1DelayDays,
+      step2DelayDays:
+        req.body?.step2DelayDays !== undefined
+          ? Math.max(2, Math.min(30, Math.floor(Number(req.body.step2DelayDays) || cur.step2DelayDays)))
+          : cur.step2DelayDays,
+      autoStopOnReplyOrBooking:
+        typeof req.body?.autoStopOnReplyOrBooking === 'boolean'
+          ? req.body.autoStopOnReplyOrBooking
+          : cur.autoStopOnReplyOrBooking,
+      hotTriggerEnabled:
+        typeof req.body?.hotTriggerEnabled === 'boolean'
+          ? req.body.hotTriggerEnabled
+          : cur.hotTriggerEnabled,
+      competitorGapEnabled:
+        typeof req.body?.competitorGapEnabled === 'boolean'
+          ? req.body.competitorGapEnabled
+          : cur.competitorGapEnabled,
+      preCallBriefEnabled:
+        typeof req.body?.preCallBriefEnabled === 'boolean'
+          ? req.body.preCallBriefEnabled
+          : cur.preCallBriefEnabled,
+      proposalAutoNudgeHours:
+        req.body?.proposalAutoNudgeHours !== undefined
+          ? Math.max(1, Math.min(168, Math.floor(Number(req.body.proposalAutoNudgeHours) || cur.proposalAutoNudgeHours)))
+          : cur.proposalAutoNudgeHours,
+    };
+    store.automationSettings = next;
+    writeStore(store);
+    return res.json({ automationSettings: next });
+  });
+
+  app.post('/api/autopilot/automation/run-cycle', async (req, res) => {
+    const startedAt = new Date().toISOString();
+    try {
+      const originUrl = getOriginUrl(req);
+      const result = await runAutomationCycle(originUrl);
+      const store = readStore();
+      const totalActions =
+        result.stoppedDrips +
+        result.preparedFollowUps +
+        result.enrichedHotLeads +
+        result.preparedBriefs +
+        result.preparedNudges;
+      if (totalActions > 0) {
+        store.runLogs = [
+          {
+            id: `log-${crypto.randomBytes(4).toString('hex')}`,
+            scheduleName: 'دورة أنظمة أتمتة المبيعات الذكية',
+            trigger: 'manual',
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            discoveredCount: 0,
+            auditedCount: totalActions,
+            status: 'success',
+            message: `تم تنفيذ ${totalActions} إجراء أتمتة (متابعات: ${result.preparedFollowUps}، ساخن: ${result.enrichedHotLeads}، ملفات مكالمات: ${result.preparedBriefs}، تذكيرات عروض: ${result.preparedNudges}، إيقاف تلقائي: ${result.stoppedDrips}).`,
+          },
+          ...store.runLogs,
+        ];
+        writeStore(store);
+      }
+      return res.json({ result, automationSettings: store.automationSettings });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تشغيل دورة الأتمتة.';
+      return res.status(500).json({ error: msg });
+    }
   });
 
   // ==================== Schedules CRUD ====================
@@ -203,6 +299,7 @@ async function startServer() {
               country: lead.country,
               websiteUrl: lead.websiteUrl,
               source: 'autopilot',
+              includeCompetitors: store.automationSettings.competitorGapEnabled,
             });
             lead.auditStatus = 'completed';
             lead.auditReportId = report.id;
@@ -340,6 +437,7 @@ async function startServer() {
           country: lead.country,
           websiteUrl: lead.websiteUrl,
           source: 'manual',
+          includeCompetitors: store.automationSettings.competitorGapEnabled,
         });
         lead.auditStatus = 'completed';
         lead.auditReportId = report.id;
@@ -442,14 +540,17 @@ async function startServer() {
 
     const nowIso = new Date().toISOString();
     let nextLastSent = current.lastSentAt;
+    const step1Days = Math.max(1, store.automationSettings.step1DelayDays || 3);
+    const step2DeltaDays = Math.max(1, (store.automationSettings.step2DelayDays || 7) - step1Days);
+
     if (req.body?.outreachStatus === 'sent') {
       nextLastSent = nowIso;
       if (req.body?.nextFollowUpDueAt === undefined) {
         const stepNum = typeof nextStep === 'number' ? nextStep : 0;
         if (stepNum === 0) {
-          nextDue = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+          nextDue = new Date(Date.now() + step1Days * 24 * 60 * 60 * 1000).toISOString();
         } else if (stepNum === 1) {
-          nextDue = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString();
+          nextDue = new Date(Date.now() + step2DeltaDays * 24 * 60 * 60 * 1000).toISOString();
         } else {
           nextDue = undefined;
         }
@@ -457,6 +558,33 @@ async function startServer() {
     } else if (req.body?.outreachStatus === 'replied') {
       nextDue = undefined;
     }
+
+    const autoStopReply =
+      req.body?.outreachStatus === 'replied' && store.automationSettings.autoStopOnReplyOrBooking;
+
+    const nextDripPaused =
+      typeof req.body?.dripPaused === 'boolean'
+        ? req.body.dripPaused
+        : autoStopReply
+        ? true
+        : current.dripPaused;
+
+    const nextDripStopReason =
+      typeof req.body?.dripStopReason === 'string'
+        ? sanitizeString(req.body.dripStopReason, 160) || undefined
+        : req.body?.dripPaused === false
+        ? undefined
+        : autoStopReply
+        ? 'توقف تلقائي: ردّ العميل عبر Gmail'
+        : current.dripStopReason;
+
+    const allowedIntents = new Set([
+      'very_interested',
+      'asking_price',
+      'later',
+      'not_interested',
+      'needs_info',
+    ]);
 
     const updated: AutoDiscoveredLead = {
       ...current,
@@ -477,6 +605,8 @@ async function startServer() {
           : current.gmailMessageId,
       followUpStep: nextStep,
       nextFollowUpDueAt: nextDue,
+      dripPaused: nextDripPaused,
+      dripStopReason: nextDripStopReason,
       lastReplySnippet:
         typeof req.body?.lastReplySnippet === 'string'
           ? sanitizeString(req.body.lastReplySnippet, 600)
@@ -485,6 +615,18 @@ async function startServer() {
         typeof req.body?.lastReplyAt === 'string'
           ? sanitizeString(req.body.lastReplyAt, 40)
           : current.lastReplyAt,
+      replyIntent:
+        typeof req.body?.replyIntent === 'string' && allowedIntents.has(req.body.replyIntent)
+          ? (req.body.replyIntent as AutoDiscoveredLead['replyIntent'])
+          : current.replyIntent,
+      replyIntentLabelAr:
+        typeof req.body?.replyIntentLabelAr === 'string'
+          ? sanitizeString(req.body.replyIntentLabelAr, 120)
+          : current.replyIntentLabelAr,
+      replyNextActionAr:
+        typeof req.body?.replyNextActionAr === 'string'
+          ? sanitizeString(req.body.replyNextActionAr, 240)
+          : current.replyNextActionAr,
       suggestedReplySubject:
         typeof req.body?.suggestedReplySubject === 'string'
           ? sanitizeString(req.body.suggestedReplySubject, 200)
@@ -549,7 +691,7 @@ async function startServer() {
     }
   });
 
-  // ==================== Automation #4: Suggest AI Reply to Prospect Gmail Reply ====================
+  // ==================== Automation #4 & #6: Suggest AI Reply + Intent Classification ====================
   app.post('/api/autopilot/leads/:id/suggest-reply', async (req, res) => {
     const id = sanitizeString(req.params.id, 60);
     const store = readStore();
@@ -575,10 +717,19 @@ async function startServer() {
       const latest = readStore();
       const idx = latest.discoveredLeads.findIndex((l) => l.id === id);
       if (idx !== -1) {
+        const autoStop = latest.automationSettings.autoStopOnReplyOrBooking;
         latest.discoveredLeads[idx] = {
           ...latest.discoveredLeads[idx],
           suggestedReplySubject: suggested.subject,
           suggestedReplyBody: suggested.replyBody,
+          replyIntent: suggested.replyIntent,
+          replyIntentLabelAr: suggested.replyIntentLabelAr,
+          replyNextActionAr: suggested.replyNextActionAr,
+          dripPaused: autoStop ? true : latest.discoveredLeads[idx].dripPaused,
+          dripStopReason: autoStop
+            ? latest.discoveredLeads[idx].dripStopReason || 'توقف تلقائي: ردّ العميل عبر Gmail'
+            : latest.discoveredLeads[idx].dripStopReason,
+          nextFollowUpDueAt: autoStop ? undefined : latest.discoveredLeads[idx].nextFollowUpDueAt,
         };
         writeStore(latest);
         return res.json({ lead: latest.discoveredLeads[idx], ...suggested });
@@ -586,6 +737,100 @@ async function startServer() {
       return res.json(suggested);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر توليد الرد المقترح.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // ==================== Automation #2b: Hot-Lead Instant Trigger Content ====================
+  app.post('/api/autopilot/leads/:id/hot-trigger', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const lead = store.discoveredLeads.find((l) => l.id === id);
+    if (!lead) {
+      return res.status(404).json({ error: 'العميل غير موجود.' });
+    }
+
+    const originUrl = getOriginUrl(req);
+    const reportUrl =
+      originUrl && lead.auditReportId
+        ? `${originUrl}/?page=audit_report&id=${encodeURIComponent(lead.auditReportId)}`
+        : undefined;
+    const proposalUrl =
+      originUrl && lead.proposalId
+        ? `${originUrl}/?page=proposal&id=${encodeURIComponent(lead.proposalId)}`
+        : undefined;
+
+    try {
+      const content = await generateHotLeadTriggerContent({
+        businessName: lead.businessName,
+        category: lead.category,
+        city: lead.city,
+        openCount: lead.reportOpenCount || 1,
+        topIssue: lead.topIssue,
+        reportUrl,
+        proposalUrl,
+      });
+
+      const latest = readStore();
+      const idx = latest.discoveredLeads.findIndex((l) => l.id === id);
+      if (idx !== -1) {
+        const cur = latest.discoveredLeads[idx];
+        latest.discoveredLeads[idx] = {
+          ...cur,
+          isHotOpened: true,
+          hotScore: Math.max(cur.hotScore || 0, 75),
+          hotTriggeredAt: cur.hotTriggeredAt || new Date().toISOString(),
+          hotWhatsappPitch: content.whatsappPitch,
+          hotNudgeEmailSubject: content.emailSubject,
+          hotNudgeEmailBody: content.emailBody,
+        };
+        writeStore(latest);
+        return res.json({ lead: latest.discoveredLeads[idx] });
+      }
+      return res.json({ content });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر توليد رسائل الاقتناص الفورية.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // ==================== Automation #3b: Competitor Gap Refresh ====================
+  app.post('/api/autopilot/leads/:id/competitor-gap', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const lead = store.discoveredLeads.find((l) => l.id === id);
+    if (!lead) {
+      return res.status(404).json({ error: 'العميل غير موجود.' });
+    }
+    if (!lead.auditReportId || !store.auditReports[lead.auditReportId]) {
+      return res.status(400).json({ error: 'يرجى فحص موقع العميل أولاً قبل تحليل المنافسين.' });
+    }
+
+    try {
+      const competitorAnalysis = await analyzeLocalCompetitors({
+        businessName: lead.businessName,
+        category: lead.category,
+        city: lead.city,
+        country: lead.country,
+      });
+      if (!competitorAnalysis) {
+        return res.status(502).json({ error: 'لم يتم العثور على بيانات منافسين كافية حالياً.' });
+      }
+      const latest = readStore();
+      const report = latest.auditReports[lead.auditReportId];
+      if (report) {
+        latest.auditReports[lead.auditReportId] = {
+          ...report,
+          competitorAnalysis,
+        };
+        writeStore(latest);
+      }
+      return res.json({
+        competitorAnalysis,
+        report: latest.auditReports[lead.auditReportId],
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تحليل المنافسين حالياً.';
       return res.status(500).json({ error: msg });
     }
   });
@@ -642,16 +887,103 @@ async function startServer() {
     }
 
     if (req.query.track === '1') {
+      const nowIso = new Date().toISOString();
       proposal.openCount = (proposal.openCount || 0) + 1;
-      proposal.lastOpenedAt = new Date().toISOString();
+      proposal.lastOpenedAt = nowIso;
       store.proposals[id] = proposal;
+
+      if (proposal.leadId) {
+        const leadIdx = store.discoveredLeads.findIndex((l) => l.id === proposal.leadId);
+        if (leadIdx !== -1) {
+          const curLead = store.discoveredLeads[leadIdx];
+          store.discoveredLeads[leadIdx] = {
+            ...curLead,
+            isHotOpened: true,
+            hotScore: Math.min(100, Math.max(curLead.hotScore || 50, 75) + 15),
+            hotTriggeredAt: curLead.hotTriggeredAt || nowIso,
+          };
+
+          if (store.automationSettings.hotTriggerEnabled && !curLead.hotWhatsappPitch) {
+            const originUrl = getOriginUrl(req);
+            void (async () => {
+              try {
+                const content = await generateHotLeadTriggerContent({
+                  businessName: curLead.businessName,
+                  category: curLead.category,
+                  city: curLead.city,
+                  openCount: proposal.openCount || 1,
+                  topIssue: curLead.topIssue,
+                  reportUrl:
+                    originUrl && curLead.auditReportId
+                      ? `${originUrl}/?page=audit_report&id=${encodeURIComponent(curLead.auditReportId)}`
+                      : undefined,
+                  proposalUrl: originUrl
+                    ? `${originUrl}/?page=proposal&id=${encodeURIComponent(id)}`
+                    : undefined,
+                });
+                const latest = readStore();
+                const i = latest.discoveredLeads.findIndex((l) => l.id === curLead.id);
+                if (i !== -1 && !latest.discoveredLeads[i].hotWhatsappPitch) {
+                  latest.discoveredLeads[i] = {
+                    ...latest.discoveredLeads[i],
+                    hotWhatsappPitch: content.whatsappPitch,
+                    hotNudgeEmailSubject: content.emailSubject,
+                    hotNudgeEmailBody: content.emailBody,
+                  };
+                  writeStore(latest);
+                }
+              } catch (err) {
+                console.warn('Background proposal hot-trigger enrichment failed:', err);
+              }
+            })();
+          }
+        }
+      }
       writeStore(store);
     }
 
     return res.json({ proposal });
   });
 
-  app.post('/api/proposal/:id/accept', (req, res) => {
+  app.post('/api/autopilot/proposals/:id/generate-nudge', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const proposal = store.proposals[id];
+    if (!proposal) {
+      return res.status(404).json({ error: 'عرض السعر غير موجود.' });
+    }
+
+    const originUrl = getOriginUrl(req);
+    const proposalUrl = originUrl
+      ? `${originUrl}/?page=proposal&id=${encodeURIComponent(id)}`
+      : `/?page=proposal&id=${encodeURIComponent(id)}`;
+
+    try {
+      const nudge = await generateProposalNudge({
+        businessName: proposal.businessName,
+        category: proposal.category,
+        headlineAr: proposal.headlineAr,
+        proposalUrl,
+        openCount: proposal.openCount || 1,
+      });
+      const latest = readStore();
+      if (latest.proposals[id]) {
+        latest.proposals[id] = {
+          ...latest.proposals[id],
+          reminderSubject: nudge.subject,
+          reminderBody: nudge.body,
+          reminderGeneratedAt: new Date().toISOString(),
+        };
+        writeStore(latest);
+      }
+      return res.json({ proposal: latest.proposals[id] });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر توليد تذكير الإغلاق.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/proposal/:id/accept', async (req, res) => {
     const id = sanitizeString(req.params.id, 60);
     const acceptedByName = sanitizeString(req.body?.acceptedByName, 120);
     const acceptedPackageName = sanitizeString(req.body?.acceptedPackageName, 140);
@@ -666,45 +998,62 @@ async function startServer() {
       return res.status(404).json({ error: 'عرض السعر غير موجود.' });
     }
 
-    const nowIso = new Date().toISOString();
-    proposal.acceptedAt = nowIso;
-    proposal.acceptedByName = acceptedByName;
-    proposal.acceptedPackageName = acceptedPackageName;
-    store.proposals[id] = proposal;
+    const onboardingChecklistAr = await generateOnboardingChecklist({
+      businessName: proposal.businessName,
+      category: proposal.category,
+      acceptedPackageName,
+    });
 
-    if (proposal.leadId) {
-      const idx = store.discoveredLeads.findIndex((l) => l.id === proposal.leadId);
+    const latest = readStore();
+    const targetProposal = latest.proposals[id];
+    if (!targetProposal) {
+      return res.status(404).json({ error: 'عرض السعر غير موجود.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    targetProposal.acceptedAt = nowIso;
+    targetProposal.acceptedByName = acceptedByName;
+    targetProposal.acceptedPackageName = acceptedPackageName;
+    targetProposal.onboardingChecklistAr = onboardingChecklistAr;
+    latest.proposals[id] = targetProposal;
+
+    if (targetProposal.leadId) {
+      const idx = latest.discoveredLeads.findIndex((l) => l.id === targetProposal.leadId);
       if (idx !== -1) {
-        store.discoveredLeads[idx] = {
-          ...store.discoveredLeads[idx],
+        latest.discoveredLeads[idx] = {
+          ...latest.discoveredLeads[idx],
           outreachStatus: 'replied',
           isHotOpened: true,
+          hotScore: 100,
+          dripPaused: true,
+          dripStopReason: 'اعتمد العميل عرض السعر',
+          nextFollowUpDueAt: undefined,
           notes: `وافق العميل (${acceptedByName}) على باقة: ${acceptedPackageName}`,
         };
       }
     }
 
-    store.runLogs = [
+    latest.runLogs = [
       {
         id: `log-${crypto.randomBytes(4).toString('hex')}`,
-        scheduleName: `موافقة عميل على عرض سعر: ${proposal.businessName}`,
+        scheduleName: `موافقة عميل على عرض سعر: ${targetProposal.businessName}`,
         trigger: 'inbound_magnet',
         startedAt: nowIso,
         finishedAt: nowIso,
         discoveredCount: 0,
         auditedCount: 0,
         status: 'success',
-        message: `العميل ${acceptedByName} من "${proposal.businessName}" اعتمد باقة "${acceptedPackageName}".`,
+        message: `العميل ${acceptedByName} من "${targetProposal.businessName}" اعتمد باقة "${acceptedPackageName}".`,
       },
-      ...store.runLogs,
+      ...latest.runLogs,
     ];
 
-    writeStore(store);
-    return res.json({ proposal });
+    writeStore(latest);
+    return res.json({ proposal: targetProposal });
   });
 
   // ==================== Automation #3: Public & Internal Meeting Bookings ====================
-  app.post('/api/public/book-meeting', (req, res) => {
+  app.post('/api/public/book-meeting', async (req, res) => {
     const businessName = sanitizeString(req.body?.businessName, 140);
     const contactName = sanitizeString(req.body?.contactName, 100);
     const contactEmail = sanitizeString(req.body?.contactEmail, 140);
@@ -748,22 +1097,77 @@ async function startServer() {
       createdAt: nowIso,
     };
 
-    store.meetingBookings = [booking, ...store.meetingBookings];
+    const linkedLead = matchedLeadId
+      ? store.discoveredLeads.find((l) => l.id === matchedLeadId)
+      : undefined;
+    const linkedReport = reportId ? store.auditReports[reportId] : undefined;
+
+    if (store.automationSettings.preCallBriefEnabled) {
+      try {
+        const brief = await generatePreCallBrief({
+          businessName,
+          category: linkedLead?.category || linkedReport?.category || 'خدمات أعمال',
+          city: linkedLead?.city || linkedReport?.city || 'القاهرة',
+          country: linkedLead?.country || linkedReport?.country || 'مصر',
+          contactName,
+          healthScore: linkedLead?.healthScore ?? linkedReport?.healthScore,
+          criticalIssues:
+            linkedReport?.criticalIssues || (linkedLead?.topIssue ? [linkedLead.topIssue] : []),
+          recommendedPackage:
+            linkedLead?.recommendedPackage || linkedReport?.recommendedPackage,
+          notes,
+        });
+        booking.preCallBrief = brief;
+
+        let autoProposalId = linkedLead?.proposalId;
+        if (!autoProposalId) {
+          const proposal = await generateInteractiveProposal({
+            leadId: matchedLeadId,
+            businessName,
+            category: linkedLead?.category || linkedReport?.category || 'خدمات أعمال',
+            city: linkedLead?.city || linkedReport?.city || 'القاهرة',
+            country: linkedLead?.country || linkedReport?.country || 'مصر',
+            healthScore: linkedLead?.healthScore ?? linkedReport?.healthScore,
+            criticalIssues:
+              linkedReport?.criticalIssues || (linkedLead?.topIssue ? [linkedLead.topIssue] : []),
+            recommendedPackage:
+              linkedLead?.recommendedPackage || linkedReport?.recommendedPackage,
+          });
+          autoProposalId = proposal.id;
+          const curStore = readStore();
+          curStore.proposals[proposal.id] = proposal;
+          writeStore(curStore);
+        }
+        booking.autoProposalId = autoProposalId;
+      } catch (err) {
+        console.warn('Pre-call brief/auto-proposal on booking failed safely:', err);
+      }
+    }
+
+    const latest = readStore();
+    latest.meetingBookings = [booking, ...latest.meetingBookings];
 
     if (matchedLeadId) {
-      const idx = store.discoveredLeads.findIndex((l) => l.id === matchedLeadId);
+      const idx = latest.discoveredLeads.findIndex((l) => l.id === matchedLeadId);
       if (idx !== -1) {
-        store.discoveredLeads[idx] = {
-          ...store.discoveredLeads[idx],
+        const curLead = latest.discoveredLeads[idx];
+        const autoStop = latest.automationSettings.autoStopOnReplyOrBooking;
+        latest.discoveredLeads[idx] = {
+          ...curLead,
           outreachStatus: 'replied',
           isHotOpened: true,
-          email: store.discoveredLeads[idx].email || contactEmail,
-          contactName: store.discoveredLeads[idx].contactName || contactName,
+          hotScore: Math.max(curLead.hotScore || 0, 90),
+          email: curLead.email || contactEmail,
+          contactName: curLead.contactName || contactName,
+          proposalId: curLead.proposalId || booking.autoProposalId,
+          dripPaused: autoStop ? true : curLead.dripPaused,
+          dripStopReason: autoStop ? 'توقف تلقائي: حجز مكالمة' : curLead.dripStopReason,
+          nextFollowUpDueAt: autoStop ? undefined : curLead.nextFollowUpDueAt,
         };
       }
     }
 
-    store.runLogs = [
+    latest.runLogs = [
       {
         id: `log-${crypto.randomBytes(4).toString('hex')}`,
         scheduleName: `طلب حجز اجتماع: ${businessName}`,
@@ -773,13 +1177,84 @@ async function startServer() {
         discoveredCount: 0,
         auditedCount: 0,
         status: 'success',
-        message: `طلب اجتماع جديد من ${contactName} (${businessName}) يوم ${preferredDate} الساعة ${preferredTime}.`,
+        message: `طلب اجتماع جديد من ${contactName} (${businessName}) يوم ${preferredDate} الساعة ${preferredTime}.${booking.preCallBrief ? ' وتم تجهيز ملف المكالمة وعرض السعر تلقائياً.' : ''}`,
       },
-      ...store.runLogs,
+      ...latest.runLogs,
     ];
 
-    writeStore(store);
+    writeStore(latest);
     return res.status(201).json({ booking });
+  });
+
+  app.post('/api/autopilot/meetings/:id/prepare-brief', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const idx = store.meetingBookings.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'طلب الاجتماع غير موجود.' });
+    }
+    const booking = store.meetingBookings[idx];
+    const linkedLead = booking.leadId
+      ? store.discoveredLeads.find((l) => l.id === booking.leadId)
+      : undefined;
+    const report = booking.reportId ? store.auditReports[booking.reportId] : undefined;
+
+    try {
+      const brief = await generatePreCallBrief({
+        businessName: booking.businessName,
+        category: linkedLead?.category || report?.category || 'خدمات أعمال',
+        city: linkedLead?.city || report?.city || 'القاهرة',
+        country: linkedLead?.country || report?.country || 'مصر',
+        contactName: booking.contactName,
+        healthScore: linkedLead?.healthScore ?? report?.healthScore,
+        criticalIssues: report?.criticalIssues || (linkedLead?.topIssue ? [linkedLead.topIssue] : []),
+        recommendedPackage: linkedLead?.recommendedPackage || report?.recommendedPackage,
+        notes: booking.notes,
+      });
+
+      let autoProposalId = booking.autoProposalId || linkedLead?.proposalId;
+      let createdProposal = autoProposalId ? store.proposals[autoProposalId] : undefined;
+      if (!autoProposalId) {
+        createdProposal = await generateInteractiveProposal({
+          leadId: linkedLead?.id,
+          businessName: booking.businessName,
+          category: linkedLead?.category || report?.category || 'خدمات أعمال',
+          city: linkedLead?.city || report?.city || 'القاهرة',
+          country: linkedLead?.country || report?.country || 'مصر',
+          healthScore: linkedLead?.healthScore ?? report?.healthScore,
+          criticalIssues: report?.criticalIssues || (linkedLead?.topIssue ? [linkedLead.topIssue] : []),
+          recommendedPackage: linkedLead?.recommendedPackage || report?.recommendedPackage,
+        });
+        autoProposalId = createdProposal.id;
+      }
+
+      const latest = readStore();
+      const mIdx = latest.meetingBookings.findIndex((m) => m.id === id);
+      if (mIdx !== -1) {
+        latest.meetingBookings[mIdx] = {
+          ...latest.meetingBookings[mIdx],
+          preCallBrief: brief,
+          autoProposalId,
+        };
+      }
+      if (createdProposal) {
+        latest.proposals[createdProposal.id] = createdProposal;
+        if (linkedLead) {
+          const lIdx = latest.discoveredLeads.findIndex((l) => l.id === linkedLead.id);
+          if (lIdx !== -1 && !latest.discoveredLeads[lIdx].proposalId) {
+            latest.discoveredLeads[lIdx].proposalId = createdProposal.id;
+          }
+        }
+      }
+      writeStore(latest);
+      return res.json({
+        booking: mIdx !== -1 ? latest.meetingBookings[mIdx] : booking,
+        proposal: createdProposal,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تحضير ملف المكالمة.';
+      return res.status(500).json({ error: msg });
+    }
   });
 
   app.patch('/api/autopilot/meetings/:id', (req, res) => {
@@ -864,11 +1339,17 @@ async function startServer() {
         const nowIso = new Date().toISOString();
         const current = store.discoveredLeads[leadIdx];
         const nextCount = (current.reportOpenCount || 0) + 1;
+        const nextHotScore = Math.min(
+          100,
+          Math.max(current.hotScore || 0, nextCount >= 2 ? 85 : 55) + (nextCount > 2 ? 10 : 0)
+        );
         store.discoveredLeads[leadIdx] = {
           ...current,
           reportOpenCount: nextCount,
           lastReportOpenedAt: nowIso,
           isHotOpened: true,
+          hotScore: nextHotScore,
+          hotTriggeredAt: current.hotTriggeredAt || nowIso,
         };
         if (nextCount === 1 || nextCount % 3 === 0) {
           store.runLogs = [
@@ -887,6 +1368,41 @@ async function startServer() {
           ];
         }
         writeStore(store);
+
+        if (store.automationSettings.hotTriggerEnabled && !current.hotWhatsappPitch) {
+          const originUrl = getOriginUrl(req);
+          void (async () => {
+            try {
+              const content = await generateHotLeadTriggerContent({
+                businessName: current.businessName,
+                category: current.category,
+                city: current.city,
+                openCount: nextCount,
+                topIssue: current.topIssue,
+                reportUrl: originUrl
+                  ? `${originUrl}/?page=audit_report&id=${encodeURIComponent(id)}`
+                  : undefined,
+                proposalUrl:
+                  originUrl && current.proposalId
+                    ? `${originUrl}/?page=proposal&id=${encodeURIComponent(current.proposalId)}`
+                    : undefined,
+              });
+              const latest = readStore();
+              const idx = latest.discoveredLeads.findIndex((l) => l.id === current.id);
+              if (idx !== -1 && !latest.discoveredLeads[idx].hotWhatsappPitch) {
+                latest.discoveredLeads[idx] = {
+                  ...latest.discoveredLeads[idx],
+                  hotWhatsappPitch: content.whatsappPitch,
+                  hotNudgeEmailSubject: content.emailSubject,
+                  hotNudgeEmailBody: content.emailBody,
+                };
+                writeStore(latest);
+              }
+            } catch (err) {
+              console.warn('Background hot trigger enrichment failed:', err);
+            }
+          })();
+        }
       }
     }
 
@@ -924,6 +1440,7 @@ async function startServer() {
 
     const startedAt = new Date().toISOString();
     try {
+      const preStore = readStore();
       const report = await generateBusinessAuditReport({
         businessName,
         category,
@@ -931,6 +1448,7 @@ async function startServer() {
         country,
         websiteUrl: safeWebsite,
         source: 'inbound_magnet',
+        includeCompetitors: preStore.automationSettings.competitorGapEnabled,
       });
 
       const mapsQuery = encodeURIComponent(`${businessName} ${city} ${country}`);

@@ -58,7 +58,7 @@ import {
   initialActivityLogs 
 } from './data/mockData';
 import { INITIAL_EXCEL_SCHEDULES } from './utils/excelReminderParser';
-import { Lead, LeadStatus, Campaign, AudienceList, ActiveView, AutoDiscoveredLead, MeetingBookingRequest } from './types';
+import { Lead, LeadStatus, Campaign, AudienceList, ActiveView, AutoDiscoveredLead, MeetingBookingRequest, ClientProposal } from './types';
 import { ShieldCheck, Activity, Send } from 'lucide-react';
 import { useEffect } from 'react';
 
@@ -284,6 +284,8 @@ export default function App() {
         const bookings: MeetingBookingRequest[] = Array.isArray(data?.meetingBookings)
           ? data.meetingBookings
           : [];
+        const proposalsMap: Record<string, ClientProposal> =
+          data?.proposals && typeof data.proposals === 'object' ? data.proposals : {};
         if (cancelled) return;
 
         const pendingInbound = discovered.filter(
@@ -299,6 +301,21 @@ export default function App() {
             .filter((b) => Boolean(b.leadId))
             .map((b) => `crm-${b.leadId}`)
         );
+        const wonLeadMap = new Map<string, ClientProposal>();
+        for (const p of Object.values(proposalsMap)) {
+          if (p.acceptedAt && p.leadId) {
+            wonLeadMap.set(`crm-${p.leadId}`, p);
+          }
+        }
+        const hotLeadIds = new Set(
+          discovered
+            .filter(
+              (item) =>
+                item.isHotOpened &&
+                ((item.reportOpenCount || 0) >= 2 || (item.hotScore || 0) >= 50)
+            )
+            .map((item) => `crm-${item.id}`)
+        );
 
         const today = new Date().toISOString().split('T')[0];
 
@@ -306,21 +323,59 @@ export default function App() {
           let changed = false;
           const existingIds = new Set(prev.map((l) => l.id));
 
-          // 1. Update statuses for replied prospects & booked meetings
+          // 1. Update statuses for won proposals, booked meetings, replied prospects & hot opens
           const updated = prev.map((l) => {
+            const wonProp = wonLeadMap.get(l.id);
+            if (wonProp && l.status !== 'won') {
+              changed = true;
+              const existingNotes = l.notes || [];
+              const hasWonNote = existingNotes.some((n) => n.id === `note-won-${wonProp.id}`);
+              const nextNotes = hasWonNote
+                ? existingNotes
+                : [
+                    {
+                      id: `note-won-${wonProp.id}`,
+                      author: 'أتمتة إغلاق الصفقات',
+                      text: `اعتمد العميل (${wonProp.acceptedByName || 'المسؤول'}) باقة "${wonProp.acceptedPackageName || 'النمو'}" وتم إنشاء خطة البدء التلقائية.`,
+                      createdAt: new Date().toLocaleString('ar-EG'),
+                      tag: 'Deal Won',
+                    },
+                    ...existingNotes,
+                  ];
+              return {
+                ...l,
+                status: 'won' as LeadStatus,
+                qualityTier: 'hot' as const,
+                lastActivityDate: today,
+                notes: nextNotes,
+              };
+            }
             if (
               bookedLeadIds.has(l.id) &&
               (l.status === 'new' || l.status === 'review_queue' || l.status === 'contacted' || l.status === 'negotiating')
             ) {
               changed = true;
-              return { ...l, status: 'meeting_scheduled' as LeadStatus, lastActivityDate: today };
+              return { ...l, status: 'meeting_scheduled' as LeadStatus, qualityTier: 'hot' as const, lastActivityDate: today };
             }
             if (
               repliedLeadIds.has(l.id) &&
               (l.status === 'new' || l.status === 'review_queue' || l.status === 'contacted')
             ) {
               changed = true;
-              return { ...l, status: 'negotiating' as LeadStatus, lastActivityDate: today };
+              return { ...l, status: 'negotiating' as LeadStatus, qualityTier: 'hot' as const, lastActivityDate: today };
+            }
+            if (hotLeadIds.has(l.id)) {
+              const shouldPromoteStatus =
+                l.status === 'new' || l.status === 'review_queue' || l.status === 'contacted';
+              if (shouldPromoteStatus || l.qualityTier !== 'hot') {
+                changed = true;
+                return {
+                  ...l,
+                  qualityTier: 'hot' as const,
+                  status: shouldPromoteStatus ? ('negotiating' as LeadStatus) : l.status,
+                  lastActivityDate: today,
+                };
+              }
             }
             return l;
           });

@@ -268,16 +268,34 @@ export const PublicProposalView: React.FC<PublicProposalViewProps> = ({
             {/* Client Approval CTA */}
             <section className="p-6 rounded-2xl bg-[#10131d] border border-emerald-500/30 space-y-4 print:hidden">
               {acceptSuccess ? (
-                <div className="text-center py-4 space-y-2">
-                  <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
-                  <h3 className="text-lg font-bold text-white">
-                    تم اعتماد العرض بنجاح!
-                  </h3>
-                  <p className="text-xs text-slate-300">
-                    تم تسجيل موافقة <strong>{proposal.acceptedByName}</strong> على{' '}
-                    <strong className="text-emerald-400">{proposal.acceptedPackageName}</strong>.
-                    سيتواصل معكم مدير الحساب خلال ساعات لبدء التنفيذ.
-                  </p>
+                <div className="py-4 space-y-4">
+                  <div className="text-center space-y-2">
+                    <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+                    <h3 className="text-lg font-bold text-white">
+                      تم اعتماد العرض بنجاح!
+                    </h3>
+                    <p className="text-xs text-slate-300">
+                      تم تسجيل موافقة <strong>{proposal.acceptedByName}</strong> على{' '}
+                      <strong className="text-emerald-400">{proposal.acceptedPackageName}</strong>.
+                      سيتواصل معكم مدير الحساب خلال ساعات لبدء التنفيذ.
+                    </p>
+                  </div>
+                  {Array.isArray(proposal.onboardingChecklistAr) &&
+                    proposal.onboardingChecklistAr.length > 0 && (
+                      <div className="max-w-2xl mx-auto p-4 rounded-xl bg-[#0a0c13] border border-emerald-500/25 space-y-2">
+                        <div className="text-xs font-bold text-emerald-300">
+                          الخطوات التنفيذية المباشرة الآن:
+                        </div>
+                        <ul className="space-y-1.5 text-xs text-slate-300">
+                          {proposal.onboardingChecklistAr.map((step, i) => (
+                            <li key={i} className="flex items-start gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                              <span>{step}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                 </div>
               ) : (
                 <form onSubmit={handleAcceptProposal} className="space-y-4">

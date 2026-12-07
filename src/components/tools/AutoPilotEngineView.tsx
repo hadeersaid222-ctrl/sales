@@ -26,6 +26,7 @@ import {
   MapPin,
   LogOut,
   Flame,
+  Target,
 } from 'lucide-react';
 import type {
   AutoDiscoveredLead,
@@ -35,6 +36,7 @@ import type {
   ClientProposal,
   Lead,
   MeetingBookingRequest,
+  SalesAutomationSettings,
   WorkspaceSyncMeta,
 } from '../../types';
 import {
@@ -116,6 +118,18 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   const [meetingBookings, setMeetingBookings] = useState<MeetingBookingRequest[]>([]);
   const [proposals, setProposals] = useState<Record<string, ClientProposal>>({});
   const [workspaceSync, setWorkspaceSync] = useState<WorkspaceSyncMeta>({});
+  const [automationSettings, setAutomationSettings] = useState<SalesAutomationSettings>({
+    dripAutoPrepare: true,
+    step1DelayDays: 3,
+    step2DelayDays: 7,
+    autoStopOnReplyOrBooking: true,
+    hotTriggerEnabled: true,
+    competitorGapEnabled: true,
+    preCallBriefEnabled: true,
+    proposalAutoNudgeHours: 48,
+  });
+  const [isRunningAutomationCycle, setIsRunningAutomationCycle] = useState(false);
+  const [isRefreshingCompetitorGap, setIsRefreshingCompetitorGap] = useState(false);
 
   const [isLoadingState, setIsLoadingState] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -199,6 +213,9 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
       setMeetingBookings(Array.isArray(data.meetingBookings) ? data.meetingBookings : []);
       setProposals(data.proposals && typeof data.proposals === 'object' ? data.proposals : {});
       setWorkspaceSync(data.workspaceSync && typeof data.workspaceSync === 'object' ? data.workspaceSync : {});
+      if (data.automationSettings && typeof data.automationSettings === 'object') {
+        setAutomationSettings(data.automationSettings);
+      }
       setErrorBanner(null);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'حدث خطأ أثناء تحميل حالة المحرك.');
@@ -206,6 +223,50 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
       if (!silent) setIsLoadingState(false);
     }
   }, []);
+
+  const handleUpdateAutomationSettings = async (patch: Partial<SalesAutomationSettings>) => {
+    setAutomationSettings((prev) => ({ ...prev, ...patch }));
+    try {
+      const res = await fetch('/api/autopilot/automation-settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.automationSettings) setAutomationSettings(data.automationSettings);
+      }
+    } catch {
+      // keep optimistic UI
+    }
+  };
+
+  const handleRunAutomationCycle = async () => {
+    setIsRunningAutomationCycle(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/autopilot/automation/run-cycle', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'تعذر تشغيل دورة الأتمتة.');
+      await fetchState(true);
+      const r = data.result || {};
+      const total =
+        (r.stoppedDrips || 0) +
+        (r.preparedFollowUps || 0) +
+        (r.enrichedHotLeads || 0) +
+        (r.preparedBriefs || 0) +
+        (r.preparedNudges || 0);
+      showNotice(
+        total > 0
+          ? `اكتملت دورة الأتمتة: متابعات (${r.preparedFollowUps || 0})، ساخن (${r.enrichedHotLeads || 0})، ملفات مكالمات (${r.preparedBriefs || 0})، تذكيرات (${r.preparedNudges || 0}).`
+          : 'دورة الأتمتة محدّثة بالكامل — لا توجد مهام معلقة حالياً.'
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'تعذر تشغيل دورة الأتمتة.');
+    } finally {
+      setIsRunningAutomationCycle(false);
+    }
+  };
 
   useEffect(() => {
     fetchState(false);
@@ -368,9 +429,14 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
             gmailThreadId: reply.threadId,
           }),
         }).catch(() => {});
+        await fetch(`/api/autopilot/leads/${encodeURIComponent(reply.leadId)}/suggest-reply`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customerReplyText: reply.snippet }),
+        }).catch(() => {});
       }
       await fetchState(true);
-      showNotice(`تم رصد ${replies.length} رد جديد من عملاء عبر Gmail وتم تحديث حالتهم تلقائياً!`);
+      showNotice(`تم رصد ${replies.length} رد جديد عبر Gmail، وتصنيف نية العملاء وإيقاف المتابعة وتجهيز الردود المقترحة!`);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'تعذر فحص ردود Gmail.');
     } finally {
@@ -774,7 +840,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
     const activeScheds = schedules.filter((s) => s.active).length;
     const unimported = discoveredLeads.filter((l) => !l.importedToCrm).length;
     const hotOpens = discoveredLeads.filter((l) => (l.reportOpenCount || 0) > 0).length;
-    const pendingMeetings = meetingBookings.filter((b) => b.status === 'pending').length;
+    const pendingMeetings = meetingBookings.filter((b) => b.status === 'pending_calendar').length;
     const replied = discoveredLeads.filter((l) => l.outreachStatus === 'replied').length;
     const automationAlertCount = hotOpens + pendingMeetings + replied;
     return { total, audited, inbound, activeScheds, unimported, automationAlertCount };
@@ -979,16 +1045,20 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
         />
       )}
 
-      {/* ==================== TAB 1.5: UNIFIED AUTOMATION HUB (5 AUTOMATIONS) ==================== */}
+      {/* ==================== TAB 1.5: UNIFIED AUTOMATION HUB (6 AUTOMATIONS) ==================== */}
       {activeTab === 'automation' && (
         <AutomationHubTab
           discoveredLeads={discoveredLeads}
           meetingBookings={meetingBookings}
           proposals={proposals}
           workspaceSync={workspaceSync}
+          automationSettings={automationSettings}
           isWorkspaceConnected={isGmailConnected}
           onConnectWorkspace={handleConnectGmail}
           onRefreshState={() => fetchState(true)}
+          onUpdateAutomationSettings={handleUpdateAutomationSettings}
+          onRunAutomationCycle={handleRunAutomationCycle}
+          isRunningAutomationCycle={isRunningAutomationCycle}
           onOpenGmailConfirm={(drafts) => {
             if (!isGmailConnected) {
               setErrorBanner('يرجى ربط حساب Google Workspace أولاً قبل إرسال البريد عبر Gmail.');
@@ -1792,6 +1862,72 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
                           ))}
                         </ul>
                       </div>
+                    </div>
+
+                    {/* Competitor Gap Analysis inside Modal */}
+                    <div className="p-4 rounded-xl bg-[#161925] border border-amber-500/25 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                          <Target className="w-4 h-4" />
+                          <span>مقارنة المنافسين المباشرين في {selectedAuditReport.city}</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isRefreshingCompetitorGap}
+                          onClick={async () => {
+                            setIsRefreshingCompetitorGap(true);
+                            try {
+                              const res = await fetch(
+                                `/api/autopilot/leads/${encodeURIComponent(selectedLeadForModal.id)}/competitor-gap`,
+                                { method: 'POST' }
+                              );
+                              const data = await res.json();
+                              if (!res.ok) throw new Error(data.error || 'تعذر تحديث تحليل المنافسين.');
+                              if (data.report) setSelectedAuditReport(data.report);
+                              showNotice('تم تحديث مقارنة المنافسين الحية بنجاح.');
+                            } catch (err) {
+                              setErrorBanner(
+                                err instanceof Error ? err.message : 'تعذر تحليل المنافسين.'
+                              );
+                            } finally {
+                              setIsRefreshingCompetitorGap(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/30 text-amber-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isRefreshingCompetitorGap ? 'animate-spin' : ''}`} />
+                          <span>
+                            {selectedAuditReport.competitorAnalysis
+                              ? 'تحديث المنافسين'
+                              : 'تحليل المنافسين الآن'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {selectedAuditReport.competitorAnalysis &&
+                      selectedAuditReport.competitorAnalysis.competitors.length > 0 ? (
+                        <div className="space-y-2.5 text-xs">
+                          <p className="text-slate-300">
+                            {selectedAuditReport.competitorAnalysis.summaryAr}
+                          </p>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {selectedAuditReport.competitorAnalysis.competitors.map((comp, i) => (
+                              <div
+                                key={i}
+                                className="p-3 rounded-lg bg-[#0a0c13] border border-white/[0.08] space-y-1"
+                              >
+                                <div className="font-bold text-white">{comp.name}</div>
+                                <div className="text-emerald-300">التفوق: {comp.strengthAr}</div>
+                                <div className="text-amber-300">الفجوة: {comp.gapVsClientAr}</div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="text-xs text-slate-400">
+                          اضغط «تحليل المنافسين الآن» لجلب أبرز منافسين حقيقيين في نتائج جوجل وإرفاقهم في التقرير.
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

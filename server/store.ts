@@ -24,6 +24,19 @@ export interface WebsiteTechnicalCheck {
   errorReason?: string;
 }
 
+export interface CompetitorComparisonItem {
+  name: string;
+  websiteUrl?: string;
+  strengthAr: string;
+  gapVsClientAr: string;
+}
+
+export interface CompetitorGapAnalysis {
+  summaryAr: string;
+  competitors: CompetitorComparisonItem[];
+  whyCompetitorsWinAr: string;
+}
+
 export interface ClientAuditReport {
   id: string;
   businessName: string;
@@ -42,8 +55,16 @@ export interface ClientAuditReport {
   personalizedEmailBody: string;
   personalizedShortPitch: string;
   technicalCheck: WebsiteTechnicalCheck | null;
+  competitorAnalysis?: CompetitorGapAnalysis | null;
   source: 'autopilot' | 'manual' | 'inbound_magnet';
 }
+
+export type ReplyIntent =
+  | 'very_interested'
+  | 'asking_price'
+  | 'later'
+  | 'not_interested'
+  | 'needs_info';
 
 export interface AutoDiscoveredLead {
   id: string;
@@ -74,11 +95,16 @@ export interface AutoDiscoveredLead {
   importedToCrm: boolean;
   outreachStatus: 'new' | 'copied' | 'sent' | 'replied';
   notes?: string;
-  // Automation #1: Report open tracking
+  // Automation #1: Report open tracking & Hot-Lead Instant Trigger
   reportOpenCount?: number;
   lastReportOpenedAt?: string;
   isHotOpened?: boolean;
-  // Automation #2: Follow-up sequences
+  hotScore?: number;
+  hotTriggeredAt?: string;
+  hotWhatsappPitch?: string;
+  hotNudgeEmailSubject?: string;
+  hotNudgeEmailBody?: string;
+  // Automation #2: Autonomous Drip Follow-up sequences
   lastSentAt?: string;
   gmailThreadId?: string;
   gmailMessageId?: string;
@@ -86,13 +112,27 @@ export interface AutoDiscoveredLead {
   nextFollowUpDueAt?: string;
   followUpEmailSubject?: string;
   followUpEmailBody?: string;
-  // Automation #4: Reply detection
+  dripPaused?: boolean;
+  dripStopReason?: string;
+  // Automation #4 & #6: Reply detection & AI Intent Classifier
   lastReplySnippet?: string;
   lastReplyAt?: string;
+  replyIntent?: ReplyIntent;
+  replyIntentLabelAr?: string;
+  replyNextActionAr?: string;
   suggestedReplySubject?: string;
   suggestedReplyBody?: string;
   // Automation #5: Tailored interactive proposal
   proposalId?: string;
+}
+
+export interface PreCallBrief {
+  generatedAt: string;
+  qualificationScore: number;
+  leadIntentSummaryAr: string;
+  talkingPointsAr: string[];
+  likelyObjectionsAr: { objection: string; response: string }[];
+  recommendedClosingOfferAr: string;
 }
 
 export interface MeetingBookingRequest {
@@ -110,6 +150,8 @@ export interface MeetingBookingRequest {
   calendarEventId?: string;
   calendarEventUrl?: string;
   meetLink?: string;
+  preCallBrief?: PreCallBrief;
+  autoProposalId?: string;
   createdAt: string;
 }
 
@@ -140,6 +182,22 @@ export interface ClientProposal {
   acceptedAt?: string;
   acceptedByName?: string;
   acceptedPackageName?: string;
+  reminderSubject?: string;
+  reminderBody?: string;
+  reminderGeneratedAt?: string;
+  onboardingChecklistAr?: string[];
+}
+
+export interface SalesAutomationSettings {
+  dripAutoPrepare: boolean;
+  step1DelayDays: number;
+  step2DelayDays: number;
+  autoStopOnReplyOrBooking: boolean;
+  hotTriggerEnabled: boolean;
+  competitorGapEnabled: boolean;
+  preCallBriefEnabled: boolean;
+  proposalAutoNudgeHours: number;
+  lastAutomationCycleAt?: string;
 }
 
 export interface WorkspaceSyncMeta {
@@ -187,7 +245,19 @@ export interface AutoPilotStoreData {
   meetingBookings: MeetingBookingRequest[];
   proposals: Record<string, ClientProposal>;
   workspaceSync: WorkspaceSyncMeta;
+  automationSettings: SalesAutomationSettings;
 }
+
+const DEFAULT_AUTOMATION_SETTINGS: SalesAutomationSettings = {
+  dripAutoPrepare: true,
+  step1DelayDays: 3,
+  step2DelayDays: 7,
+  autoStopOnReplyOrBooking: true,
+  hotTriggerEnabled: true,
+  competitorGapEnabled: true,
+  preCallBriefEnabled: true,
+  proposalAutoNudgeHours: 48,
+};
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'autopilot-store.json');
@@ -236,6 +306,7 @@ function createDefaultStore(): AutoPilotStoreData {
     meetingBookings: [],
     proposals: {},
     workspaceSync: {},
+    automationSettings: { ...DEFAULT_AUTOMATION_SETTINGS },
   };
 }
 
@@ -267,6 +338,12 @@ export function readStore(): AutoPilotStoreData {
       proposals: parsed.proposals && typeof parsed.proposals === 'object' ? parsed.proposals : {},
       workspaceSync:
         parsed.workspaceSync && typeof parsed.workspaceSync === 'object' ? parsed.workspaceSync : {},
+      automationSettings: {
+        ...DEFAULT_AUTOMATION_SETTINGS,
+        ...(parsed.automationSettings && typeof parsed.automationSettings === 'object'
+          ? parsed.automationSettings
+          : {}),
+      },
     };
   } catch (err) {
     console.error('Failed to read autopilot store, initializing fresh store:', err);
@@ -285,6 +362,10 @@ export function writeStore(data: AutoPilotStoreData): void {
     meetingBookings: (data.meetingBookings || []).slice(0, 200),
     proposals: data.proposals || {},
     workspaceSync: data.workspaceSync || {},
+    automationSettings: {
+      ...DEFAULT_AUTOMATION_SETTINGS,
+      ...(data.automationSettings || {}),
+    },
   };
   const tmpPath = path.resolve(DATA_DIR, `autopilot-store.${Date.now()}.tmp`);
   if (!tmpPath.startsWith(DATA_DIR + path.sep)) {

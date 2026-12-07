@@ -8,6 +8,8 @@ import {
   ShieldCheck,
   TrendingUp,
   Calendar,
+  Target,
+  ExternalLink,
 } from 'lucide-react';
 import type { ClientAuditReport } from '../../types';
 
@@ -430,6 +432,62 @@ export const PublicAuditPortalView: React.FC<PublicAuditPortalViewProps> = ({
                 </ul>
               </div>
             </div>
+
+            {report.competitorAnalysis && report.competitorAnalysis.competitors.length > 0 && (
+              <div className="p-6 rounded-2xl bg-[#10131d] border border-amber-500/25 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                    <Target className="w-4 h-4" />
+                    <span>تحليل فجوة المنافسين المباشرين في {report.city}</span>
+                  </h3>
+                  <span className="text-[11px] text-slate-400">
+                    مقارنة حية لنتائج البحث الحالية
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  {report.competitorAnalysis.summaryAr}
+                </p>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {report.competitorAnalysis.competitors.map((comp, idx) => (
+                    <div
+                      key={idx}
+                      className="p-4 rounded-xl bg-[#0a0c13] border border-white/[0.08] space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sm text-white">{comp.name}</span>
+                        {comp.websiteUrl && (
+                          <a
+                            href={comp.websiteUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            dir="ltr"
+                            className="text-[11px] text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>الموقع</span>
+                          </a>
+                        )}
+                      </div>
+                      <div className="text-xs text-emerald-300">
+                        <span className="text-slate-400">نقطة تفوقه: </span>
+                        {comp.strengthAr}
+                      </div>
+                      <div className="text-xs text-amber-300">
+                        <span className="text-slate-400">الفجوة مقارنة بكم: </span>
+                        {comp.gapVsClientAr}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-100">
+                  <strong className="text-amber-300">الخلاصة التنافسية: </strong>
+                  {report.competitorAnalysis.whyCompetitorsWinAr}
+                </div>
+              </div>
+            )}
 
             <div className="p-6 rounded-2xl bg-blue-600/10 border border-blue-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">

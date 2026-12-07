@@ -508,6 +508,19 @@ export interface WebsiteTechnicalCheck {
   errorReason?: string;
 }
 
+export interface CompetitorComparisonItem {
+  name: string;
+  websiteUrl?: string;
+  strengthAr: string;
+  gapVsClientAr: string;
+}
+
+export interface CompetitorGapAnalysis {
+  summaryAr: string;
+  competitors: CompetitorComparisonItem[];
+  whyCompetitorsWinAr: string;
+}
+
 export interface ClientAuditReport {
   id: string;
   businessName: string;
@@ -526,8 +539,16 @@ export interface ClientAuditReport {
   personalizedEmailBody: string;
   personalizedShortPitch: string;
   technicalCheck: WebsiteTechnicalCheck | null;
+  competitorAnalysis?: CompetitorGapAnalysis | null;
   source: 'autopilot' | 'manual' | 'inbound_magnet';
 }
+
+export type ReplyIntent =
+  | 'very_interested'
+  | 'asking_price'
+  | 'later'
+  | 'not_interested'
+  | 'needs_info';
 
 export interface AutoDiscoveredLead {
   id: string;
@@ -561,6 +582,11 @@ export interface AutoDiscoveredLead {
   reportOpenCount?: number;
   lastReportOpenedAt?: string;
   isHotOpened?: boolean;
+  hotScore?: number;
+  hotTriggeredAt?: string;
+  hotWhatsappPitch?: string;
+  hotNudgeEmailSubject?: string;
+  hotNudgeEmailBody?: string;
   lastSentAt?: string;
   gmailThreadId?: string;
   gmailMessageId?: string;
@@ -568,11 +594,25 @@ export interface AutoDiscoveredLead {
   nextFollowUpDueAt?: string;
   followUpEmailSubject?: string;
   followUpEmailBody?: string;
+  dripPaused?: boolean;
+  dripStopReason?: string;
   lastReplySnippet?: string;
   lastReplyAt?: string;
+  replyIntent?: ReplyIntent;
+  replyIntentLabelAr?: string;
+  replyNextActionAr?: string;
   suggestedReplySubject?: string;
   suggestedReplyBody?: string;
   proposalId?: string;
+}
+
+export interface PreCallBrief {
+  generatedAt: string;
+  qualificationScore: number;
+  leadIntentSummaryAr: string;
+  talkingPointsAr: string[];
+  likelyObjectionsAr: { objection: string; response: string }[];
+  recommendedClosingOfferAr: string;
 }
 
 export interface MeetingBookingRequest {
@@ -590,6 +630,8 @@ export interface MeetingBookingRequest {
   calendarEventId?: string;
   calendarEventUrl?: string;
   meetLink?: string;
+  preCallBrief?: PreCallBrief;
+  autoProposalId?: string;
   createdAt: string;
 }
 
@@ -620,12 +662,28 @@ export interface ClientProposal {
   acceptedAt?: string;
   acceptedByName?: string;
   acceptedPackageName?: string;
+  reminderSubject?: string;
+  reminderBody?: string;
+  reminderGeneratedAt?: string;
+  onboardingChecklistAr?: string[];
 }
 
 export interface WorkspaceSyncMeta {
   googleSheetId?: string;
   googleSheetUrl?: string;
   lastSheetSyncAt?: string;
+}
+
+export interface SalesAutomationSettings {
+  dripAutoPrepare: boolean;
+  step1DelayDays: number;
+  step2DelayDays: number;
+  autoStopOnReplyOrBooking: boolean;
+  hotTriggerEnabled: boolean;
+  competitorGapEnabled: boolean;
+  preCallBriefEnabled: boolean;
+  proposalAutoNudgeHours: number;
+  lastAutomationCycleAt?: string;
 }
 
 export interface AutoPilotSchedule {

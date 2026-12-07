@@ -2,7 +2,11 @@ import { GoogleGenAI, Type } from '@google/genai';
 import dns from 'dns/promises';
 import net from 'net';
 import crypto from 'crypto';
-import type { ClientAuditReport, WebsiteTechnicalCheck } from './store.ts';
+import type {
+  ClientAuditReport,
+  CompetitorGapAnalysis,
+  WebsiteTechnicalCheck,
+} from './store.ts';
 
 let cachedAi: GoogleGenAI | null = null;
 
@@ -266,6 +270,83 @@ export async function probeWebsiteTechnical(rawUrl: string): Promise<WebsiteTech
   }
 }
 
+export async function analyzeLocalCompetitors(params: {
+  businessName: string;
+  category: string;
+  city: string;
+  country: string;
+}): Promise<CompetitorGapAnalysis | null> {
+  try {
+    const ai = getGeminiClient();
+    const searchPrompt = `ابحث في جوجل عن أبرز شركتين أو نشاطين منافسين حقيقيين في مجال "${params.category}" في "${params.city} - ${params.country}" (بخلاف "${params.businessName}").
+اذكر لكل منافس حقيقي ظهر في نتائج البحث:
+- اسمه الحقيقي وموقعه الإلكتروني إن وجد
+- سبب تفوقه في الظهور الرقمي (تنظيم الموقع، وضوح الخدمات، وجود نموذج حجز/تواصل أو تهيئة محركات البحث)
+- الفجوة مقارنة بشركة "${params.businessName}".`;
+
+    const grounded = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: searchPrompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    });
+
+    const groundedText = grounded.text || '';
+    if (!groundedText.trim()) return null;
+
+    const structured = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `استخرج من النص التالي تحليلاً منظماً لأبرز منافسين حقيقيين (بحد أقصى 2 منافسين) بدون اختراع أسماء أو روابط غير مذكورة:\n\n${groundedText}`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summaryAr: { type: Type.STRING },
+            whyCompetitorsWinAr: { type: Type.STRING },
+            competitors: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  websiteUrl: { type: Type.STRING },
+                  strengthAr: { type: Type.STRING },
+                  gapVsClientAr: { type: Type.STRING },
+                },
+                required: ['name', 'strengthAr', 'gapVsClientAr'],
+              },
+            },
+          },
+          required: ['summaryAr', 'whyCompetitorsWinAr', 'competitors'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(structured.text || '{}') as Partial<CompetitorGapAnalysis>;
+    if (!Array.isArray(parsed.competitors) || parsed.competitors.length === 0) return null;
+
+    return {
+      summaryAr:
+        parsed.summaryAr?.trim() ||
+        `مقارنة مباشرة مع أبرز المنافسين الظاهرين في نتائج بحث ${params.city}.`,
+      whyCompetitorsWinAr:
+        parsed.whyCompetitorsWinAr?.trim() ||
+        'المنافسون الأوائل يظهرون بصفحات خدمات واضحة وتهيئة أفضل لمحركات البحث وخرائط جوجل.',
+      competitors: parsed.competitors.slice(0, 2).map((c) => ({
+        name: String(c.name || '').trim(),
+        websiteUrl: c.websiteUrl?.trim() || undefined,
+        strengthAr: String(c.strengthAr || '').trim(),
+        gapVsClientAr: String(c.gapVsClientAr || '').trim(),
+      })),
+    };
+  } catch (err) {
+    console.warn('Competitor gap analysis skipped:', err);
+    return null;
+  }
+}
+
 export async function generateBusinessAuditReport(params: {
   businessName: string;
   category: string;
@@ -273,10 +354,16 @@ export async function generateBusinessAuditReport(params: {
   country: string;
   websiteUrl?: string;
   source: 'autopilot' | 'manual' | 'inbound_magnet';
+  includeCompetitors?: boolean;
 }): Promise<ClientAuditReport> {
-  const { businessName, category, city, country, websiteUrl, source } = params;
+  const { businessName, category, city, country, websiteUrl, source, includeCompetitors = true } = params;
 
-  const technicalCheck = websiteUrl ? await probeWebsiteTechnical(websiteUrl) : null;
+  const [technicalCheck, competitorAnalysis] = await Promise.all([
+    websiteUrl ? probeWebsiteTechnical(websiteUrl) : Promise.resolve(null),
+    includeCompetitors
+      ? analyzeLocalCompetitors({ businessName, category, city, country })
+      : Promise.resolve(null),
+  ]);
   const ai = getGeminiClient();
 
   const technicalFacts = technicalCheck
@@ -384,6 +471,7 @@ export async function generateBusinessAuditReport(params: {
     personalizedEmailBody: parsed.personalizedEmailBody,
     personalizedShortPitch: parsed.personalizedShortPitch,
     technicalCheck,
+    competitorAnalysis,
     source,
   };
 }

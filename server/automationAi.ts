@@ -1,7 +1,7 @@
 import { Type } from '@google/genai';
 import crypto from 'crypto';
 import { getGeminiClient } from './websiteAuditor.ts';
-import type { ClientProposal } from './store.ts';
+import type { ClientProposal, PreCallBrief, ReplyIntent } from './store.ts';
 
 const AUTOMATION_MODEL = 'gemini-4-hydrogen';
 
@@ -59,12 +59,26 @@ ${input.reportUrl ? `- رابط التقرير (اذكره بشكل طبيعي):
   };
 }
 
+const INTENT_LABELS: Record<ReplyIntent, string> = {
+  very_interested: 'مهتم جداً وجاهز للخطوة التالية',
+  asking_price: 'يسأل عن السعر والباقات',
+  later: 'مؤجل لاحقاً',
+  not_interested: 'غير مهتم حالياً',
+  needs_info: 'يحتاج توضيحاً أو تفاصيل إضافية',
+};
+
 export async function generateSuggestedReply(input: {
   businessName: string;
   category: string;
   customerReplyText: string;
   recommendedPackage?: string;
-}): Promise<{ subject: string; replyBody: string }> {
+}): Promise<{
+  subject: string;
+  replyBody: string;
+  replyIntent: ReplyIntent;
+  replyIntentLabelAr: string;
+  replyNextActionAr: string;
+}> {
   const ai = getGeminiClient();
 
   const prompt = `أنت مدير مبيعات B2B محترف في وكالة تسويق رقمي وتطوير مواقع و SEO/GEO (سويفت مايند).
@@ -74,7 +88,241 @@ ${input.customerReplyText.slice(0, 1200)}
 """
 الباقة المقترحة له: ${input.recommendedPackage || 'باقة النمو الرقمي + SEO & GEO'}.
 
-اكتب رداً احترافياً ودوداً وواضحاً باللغة العربية يجيب على ما ذكره العميل ويقترح خطوة تالية واضحة (حجز مكالمة 15 دقيقة أو استعراض عرض السعر).`;
+المطلوب بدقة:
+1. تصنيف نية العميل إلى واحد فقط من:
+- very_interested (مهتم جداً وجاهز لمكالمة أو بدء)
+- asking_price (يسأل عن الأسعار / التكلفة / الباقات)
+- later (مشغول الآن أو يطلب التواصل لاحقاً)
+- not_interested (غير مهتم / يرفض)
+- needs_info (يسأل عن تفاصيل فنية أو أمثلة)
+2. replyNextActionAr: الخطوة التالية الموصى بها لفريق المبيعات في جملة واحدة.
+3. subject و replyBody: رد عربي احترافي ومباشر يناسب نية العميل ويقترح الخطوة التالية بوضوح (حجز مكالمة 15 دقيقة أو استعراض عرض السعر أو إنهاء محترم إذا رفض).`;
+
+  const response = await ai.models.generateContent({
+    model: AUTOMATION_MODEL,
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          replyIntent: { type: Type.STRING },
+          replyNextActionAr: { type: Type.STRING },
+          subject: { type: Type.STRING },
+          replyBody: { type: Type.STRING },
+        },
+        required: ['replyIntent', 'replyNextActionAr', 'subject', 'replyBody'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(response.text || '{}') as {
+    replyIntent?: string;
+    replyNextActionAr?: string;
+    subject?: string;
+    replyBody?: string;
+  };
+
+  const validIntents: ReplyIntent[] = [
+    'very_interested',
+    'asking_price',
+    'later',
+    'not_interested',
+    'needs_info',
+  ];
+  const intent: ReplyIntent = validIntents.includes(parsed.replyIntent as ReplyIntent)
+    ? (parsed.replyIntent as ReplyIntent)
+    : 'needs_info';
+
+  return {
+    replyIntent: intent,
+    replyIntentLabelAr: INTENT_LABELS[intent],
+    replyNextActionAr:
+      parsed.replyNextActionAr?.trim() ||
+      (intent === 'asking_price'
+        ? 'إرسال عرض السعر التفاعلي فوراً ومتابعة خلال 24 ساعة.'
+        : intent === 'very_interested'
+        ? 'تأكيد موعد مكالمة 15 دقيقة عبر Google Calendar فوراً.'
+        : 'إرسال الرد المقترح ومتابعة الحالة.'),
+    subject: parsed.subject?.trim() || `رد: تعاوننا مع ${input.businessName}`,
+    replyBody:
+      parsed.replyBody?.trim() ||
+      `مرحباً بكم،\n\nشكراً جزيلاً على ردكم السريع. يسعدنا مشاركة التفاصيل الكاملة وخطة العمل المقترحة لشركة ${input.businessName} في مكالمة سريعة مدتها 15 دقيقة في الوقت المناسب لكم.\n\nمع خالص التحية،\nفريق سويفت مايند`,
+  };
+}
+
+export async function generateHotLeadTriggerContent(input: {
+  businessName: string;
+  category: string;
+  city: string;
+  openCount: number;
+  topIssue?: string;
+  reportUrl?: string;
+  proposalUrl?: string;
+}): Promise<{
+  whatsappPitch: string;
+  emailSubject: string;
+  emailBody: string;
+}> {
+  const ai = getGeminiClient();
+
+  const prompt = `عميل محتمل فتح الآن رابط تقرير الفحص الفني الخاص بشركته (${input.openCount} مرات) — نريد رسالة فورية ذكية ولطيفة لا تبدو وكأننا نراقبه بشكل مزعج، بل تفتح باب حوار طبيعي وتستثمر اهتمامه الحالي:
+- اسم الشركة: ${input.businessName}
+- النشاط: ${input.category} (${input.city})
+- أبرز ثغرة مكتشفة: ${input.topIssue || 'تحسين الظهور في جوجل وجلب عملاء جدد'}
+${input.reportUrl ? `- رابط التقرير: ${input.reportUrl}` : ''}
+${input.proposalUrl ? `- رابط عرض السعر: ${input.proposalUrl}` : ''}
+
+أخرج:
+1. whatsappPitch: رسالة واتساب قصيرة جداً وودودة (3 أسطر) تشير لملف الفحص السريع وتعرض إرسال 3 نقاط تحسين سريعة أو مكالمة 10 دقائق.
+2. emailSubject و emailBody: بريد إلكتروني مختصر ومباشر يركز على حل أبرز ثغرة بأسرع عائد.`;
+
+  const response = await ai.models.generateContent({
+    model: AUTOMATION_MODEL,
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          whatsappPitch: { type: Type.STRING },
+          emailSubject: { type: Type.STRING },
+          emailBody: { type: Type.STRING },
+        },
+        required: ['whatsappPitch', 'emailSubject', 'emailBody'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(response.text || '{}') as {
+    whatsappPitch?: string;
+    emailSubject?: string;
+    emailBody?: string;
+  };
+
+  return {
+    whatsappPitch:
+      parsed.whatsappPitch?.trim() ||
+      `السلام عليكم فريق ${input.businessName}، معكم فريق سويفت مايند. جهزنا لكم ملخصاً عملياً لمعالجة (${input.topIssue || 'ظهوركم في جوجل'}) ومضاعفة الاستفسارات. هل يناسبكم استعراضه في مكالمة سريعة 10 دقائق اليوم؟`,
+    emailSubject:
+      parsed.emailSubject?.trim() ||
+      `أسرع 3 خطوات لتحسين نتائج ${input.businessName} هذا الشهر`,
+    emailBody:
+      parsed.emailBody?.trim() ||
+      `مرحباً فريق ${input.businessName}،\n\nبناءً على الفحص التقني الخاص بموقعكم، لاحظنا أن معالجة "${input.topIssue || 'تحسين السيو ووضوح التحويل'}" يمكن أن تضاعف استفسارات العملاء خلال أسابيع قليلة.\n\nهل يناسبكم مكالمة سريعة مدتها 10 دقائق لاستعراض خطة التنفيذ؟\n\nتحياتنا،\nفريق سويفت مايند`,
+  };
+}
+
+export async function generatePreCallBrief(input: {
+  businessName: string;
+  category: string;
+  city: string;
+  country: string;
+  contactName: string;
+  healthScore?: number;
+  criticalIssues?: string[];
+  recommendedPackage?: string;
+  notes?: string;
+}): Promise<PreCallBrief> {
+  const ai = getGeminiClient();
+
+  const prompt = `أنت مدير مبيعات خبير في وكالة سويفت مايند. لدينا مكالمة استشارية محجوزة مع:
+- الشركة: ${input.businessName} (${input.category} في ${input.city} - ${input.country})
+- العميل: ${input.contactName}
+- نتيجة الفحص الفني: ${typeof input.healthScore === 'number' ? `${input.healthScore}/100` : 'غير متوفرة'}
+- الثغرات المكتشفة: ${(input.criticalIssues || []).join(' | ') || 'تحسين الظهور في جوجل وزيادة العملاء'}
+- الباقة المرشحة: ${input.recommendedPackage || 'باقة النمو الشاملة (SEO + GEO)'}
+- ملاحظات العميل عند الحجز: ${input.notes || 'لا توجد ملاحظات إضافية'}
+
+أعد "ملف تحضير مكالمة 15 دقيقة" (Pre-Call AI Brief) باللغة العربية يشمل:
+- qualificationScore: درجة تأهيل العميل من 0 إلى 100
+- leadIntentSummaryAr: ملخص سريع لوضع العميل وسبب حاجته للخدمة
+- talkingPointsAr: 3-4 نقاط حديث قوية للمكالمة
+- likelyObjectionsAr: 2-3 اعتراضات متوقعة مع أفضل رد مقنع لكل اعتراض
+- recommendedClosingOfferAr: العرض الختامي الأنسب لاقتراحه في نهاية المكالمة`;
+
+  const response = await ai.models.generateContent({
+    model: AUTOMATION_MODEL,
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          qualificationScore: { type: Type.INTEGER },
+          leadIntentSummaryAr: { type: Type.STRING },
+          talkingPointsAr: { type: Type.ARRAY, items: { type: Type.STRING } },
+          likelyObjectionsAr: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                objection: { type: Type.STRING },
+                response: { type: Type.STRING },
+              },
+              required: ['objection', 'response'],
+            },
+          },
+          recommendedClosingOfferAr: { type: Type.STRING },
+        },
+        required: [
+          'qualificationScore',
+          'leadIntentSummaryAr',
+          'talkingPointsAr',
+          'likelyObjectionsAr',
+          'recommendedClosingOfferAr',
+        ],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(response.text || '{}') as Partial<PreCallBrief>;
+  return {
+    generatedAt: new Date().toISOString(),
+    qualificationScore: Math.max(40, Math.min(99, Number(parsed.qualificationScore) || 84)),
+    leadIntentSummaryAr:
+      parsed.leadIntentSummaryAr?.trim() ||
+      `عميل مؤهل في قطاع ${input.category} حجز مكالمة بنفسه بعد الاطلاع على الفحص الفني، ويحتاج لرفع الظهور في جوجل وتحويل الزوار إلى استفسارات.`,
+    talkingPointsAr:
+      Array.isArray(parsed.talkingPointsAr) && parsed.talkingPointsAr.length > 0
+        ? parsed.talkingPointsAr.slice(0, 4)
+        : [
+            'استعراض أبرز ثغرتين تقنيتين في التقرير وتأثيرهما على خسارة العملاء اليومية.',
+            'توضيح فرق الظهور في جوجل (SEO) ومحركات الذكاء الاصطناعي (GEO) مقارنة بالمنافسين.',
+            'عرض خطة الـ 21 يوماً وقياس العائد من أول شهر.',
+          ],
+    likelyObjectionsAr:
+      Array.isArray(parsed.likelyObjectionsAr) && parsed.likelyObjectionsAr.length > 0
+        ? parsed.likelyObjectionsAr.slice(0, 3)
+        : [
+            {
+              objection: 'السعر مرتفع مقارنة بميزانيتنا الحالية',
+              response: 'يمكن البدء بالباقة التأسيسية أو تقسيط الدفعة الأولى على مرحلتين مع ربط التنفيذ بمؤشرات أداء واضحة.',
+            },
+            {
+              objection: 'نحتاج وقتاً للتفكير ومناقشة الشركاء',
+              response: 'نرسل عرض السعر التفاعلي مباشرة بعد المكالمة مع حجز ميزة التفعيل السريع لمدة 48 ساعة.',
+            },
+          ],
+    recommendedClosingOfferAr:
+      parsed.recommendedClosingOfferAr?.trim() ||
+      `اقتراح ${input.recommendedPackage || 'باقة النمو الشاملة (SEO + GEO)'} مع خصم تفعيل أول شهر عند الاعتماد خلال 48 ساعة.`,
+  };
+}
+
+export async function generateProposalNudge(input: {
+  businessName: string;
+  category: string;
+  headlineAr: string;
+  proposalUrl: string;
+  openCount: number;
+}): Promise<{ subject: string; body: string }> {
+  const ai = getGeminiClient();
+
+  const prompt = `عميل (${input.businessName} - ${input.category}) استلم عرض سعر تفاعلي بعنوان "${input.headlineAr}" (فتحه ${input.openCount} مرة) ولم يعتمده بعد.
+رابط العرض: ${input.proposalUrl}
+
+اكتب رسالة تذكير ذكية قصيرة باللغة العربية تركز على العائد المتوقع (ROI) وتعرض مكالمة سريعة 10 دقائق للإجابة عن أي سؤال أو تعديل الباقة قبل بدء الخطة.`;
 
   const response = await ai.models.generateContent({
     model: AUTOMATION_MODEL,
@@ -85,20 +333,35 @@ ${input.customerReplyText.slice(0, 1200)}
         type: Type.OBJECT,
         properties: {
           subject: { type: Type.STRING },
-          replyBody: { type: Type.STRING },
+          body: { type: Type.STRING },
         },
-        required: ['subject', 'replyBody'],
+        required: ['subject', 'body'],
       },
     },
   });
 
-  const parsed = JSON.parse(response.text || '{}') as { subject?: string; replyBody?: string };
+  const parsed = JSON.parse(response.text || '{}') as { subject?: string; body?: string };
   return {
-    subject: parsed.subject?.trim() || `رد: تعاوننا مع ${input.businessName}`,
-    replyBody:
-      parsed.replyBody?.trim() ||
-      `مرحباً بكم،\n\nشكراً جزيلاً على ردكم السريع. يسعدنا مشاركة التفاصيل الكاملة وخطة العمل المقترحة لشركة ${input.businessName} في مكالمة سريعة مدتها 15 دقيقة في الوقت المناسب لكم.\n\nمع خالص التحية،\nفريق سويفت مايند`,
+    subject:
+      parsed.subject?.trim() ||
+      `تحديث بخصوص عرض العمل لشركة ${input.businessName}`,
+    body:
+      parsed.body?.trim() ||
+      `مرحباً فريق ${input.businessName}،\n\nأردنا التأكد من وضوح جميع بنود عرض السعر التفاعلي المرسل لكم، وهل تفضلون البدء بباقة النمو أم تعديل أي مخرجات لتناسب أولوياتكم هذا الشهر.\n\nرابط العرض للاعتماد المباشر:\n${input.proposalUrl}\n\nمع تحياتنا،\nفريق سويفت مايند`,
   };
+}
+
+export async function generateOnboardingChecklist(input: {
+  businessName: string;
+  category: string;
+  acceptedPackageName: string;
+}): Promise<string[]> {
+  return [
+    `إرسال عقد البدء وفاتورة الدفعة الأولى لباقة "${input.acceptedPackageName}" لشركة ${input.businessName}`,
+    'إنشاء مجموعة عمل مخصصة (WhatsApp / Slack) واستلام صلاحيات الموقع وحسابات التواصل و Google Business Profile',
+    `تحديد جلسة الانطلاق (Kickoff Call) خلال 24 ساعة واعتماد الكلمات المفتاحية الأساسية لقطاع ${input.category}`,
+    'تنفيذ الإصلاحات التقنية العاجلة وربط أدوات القياس (GA4 + Search Console + Pixel) في الأسبوع الأول',
+  ];
 }
 
 export async function generateInteractiveProposal(input: {
