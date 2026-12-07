@@ -558,6 +558,74 @@ export interface AutoDiscoveredLead {
   importedToCrm: boolean;
   outreachStatus: 'new' | 'copied' | 'sent' | 'replied';
   notes?: string;
+  reportOpenCount?: number;
+  lastReportOpenedAt?: string;
+  isHotOpened?: boolean;
+  lastSentAt?: string;
+  gmailThreadId?: string;
+  gmailMessageId?: string;
+  followUpStep?: number;
+  nextFollowUpDueAt?: string;
+  followUpEmailSubject?: string;
+  followUpEmailBody?: string;
+  lastReplySnippet?: string;
+  lastReplyAt?: string;
+  suggestedReplySubject?: string;
+  suggestedReplyBody?: string;
+  proposalId?: string;
+}
+
+export interface MeetingBookingRequest {
+  id: string;
+  leadId?: string;
+  reportId?: string;
+  businessName: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone?: string;
+  preferredDate: string;
+  preferredTime: string;
+  notes?: string;
+  status: 'pending_calendar' | 'scheduled' | 'cancelled';
+  calendarEventId?: string;
+  calendarEventUrl?: string;
+  meetLink?: string;
+  createdAt: string;
+}
+
+export interface ProposalPackage {
+  name: string;
+  priceLabel: string;
+  duration: string;
+  deliverables: string[];
+  recommended?: boolean;
+}
+
+export interface ClientProposal {
+  id: string;
+  leadId?: string;
+  businessName: string;
+  category: string;
+  city: string;
+  country: string;
+  createdAt: string;
+  headlineAr: string;
+  executiveSummaryAr: string;
+  goalsAr: string[];
+  packages: ProposalPackage[];
+  timelineAr: string[];
+  callToActionAr: string;
+  openCount: number;
+  lastOpenedAt?: string;
+  acceptedAt?: string;
+  acceptedByName?: string;
+  acceptedPackageName?: string;
+}
+
+export interface WorkspaceSyncMeta {
+  googleSheetId?: string;
+  googleSheetUrl?: string;
+  lastSheetSyncAt?: string;
 }
 
 export interface AutoPilotSchedule {

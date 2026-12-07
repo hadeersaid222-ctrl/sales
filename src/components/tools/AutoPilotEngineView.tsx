@@ -25,34 +25,49 @@ import {
   Send,
   MapPin,
   LogOut,
+  Flame,
 } from 'lucide-react';
 import type {
   AutoDiscoveredLead,
   AutoPilotRunLog,
   AutoPilotSchedule,
   ClientAuditReport,
+  ClientProposal,
   Lead,
+  MeetingBookingRequest,
+  WorkspaceSyncMeta,
 } from '../../types';
 import {
   GoogleMapsLiveProspector,
   type LiveMapsPlaceItem,
 } from './GoogleMapsLiveProspector';
+import { AutomationHubTab } from './AutomationHubTab';
 import { GoogleSignInButton } from '../common/GoogleSignInButton';
 import {
   GmailSendConfirmModal,
   type GmailOutboundDraft,
+  type GmailSentMeta,
 } from '../modals/GmailSendConfirmModal';
+import {
+  WorkspaceActionConfirmModal,
+  type WorkspaceConfirmConfig,
+} from '../modals/WorkspaceActionConfirmModal';
 import {
   initGmailAuth,
   isValidEmailAddress,
   signInWithGoogleGmail,
   signOutGmail,
 } from '../../services/gmailAuth';
+import {
+  detectGmailRepliesForLeads,
+  createGoogleCalendarMeeting,
+  syncLeadsToGoogleSheets,
+} from '../../services/googleWorkspace';
 
 interface AutoPilotEngineViewProps {
   leads: Lead[];
   onImportLeads: (newLeads: Lead[]) => void;
-  onOpenPublicPortal: (mode: 'free_audit' | 'audit_report', reportId?: string) => void;
+  onOpenPublicPortal: (mode: 'free_audit' | 'audit_report' | 'proposal', reportId?: string) => void;
 }
 
 function getSafeExternalUrl(raw?: string): string | null {
@@ -93,11 +108,14 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   onImportLeads,
   onOpenPublicPortal,
 }) => {
-  const [activeTab, setActiveTab] = useState<'maps' | 'leads' | 'schedules' | 'magnet' | 'logs'>('maps');
+  const [activeTab, setActiveTab] = useState<'maps' | 'leads' | 'automation' | 'schedules' | 'magnet' | 'logs'>('maps');
   const [schedules, setSchedules] = useState<AutoPilotSchedule[]>([]);
   const [discoveredLeads, setDiscoveredLeads] = useState<AutoDiscoveredLead[]>([]);
   const [runLogs, setRunLogs] = useState<AutoPilotRunLog[]>([]);
   const [runningScheduleIds, setRunningScheduleIds] = useState<string[]>([]);
+  const [meetingBookings, setMeetingBookings] = useState<MeetingBookingRequest[]>([]);
+  const [proposals, setProposals] = useState<Record<string, ClientProposal>>({});
+  const [workspaceSync, setWorkspaceSync] = useState<WorkspaceSyncMeta>({});
 
   const [isLoadingState, setIsLoadingState] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -132,12 +150,18 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   const [isLoadingReport, setIsLoadingReport] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Gmail OAuth & Confirmation Modal State
+  // Gmail & Google Workspace OAuth + Confirmation Modals State
   const [gmailUserEmail, setGmailUserEmail] = useState<string | null>(null);
   const [isGmailConnected, setIsGmailConnected] = useState(false);
   const [isConnectingGmail, setIsConnectingGmail] = useState(false);
   const [gmailDraftsToConfirm, setGmailDraftsToConfirm] = useState<GmailOutboundDraft[]>([]);
   const [isGmailModalOpen, setIsGmailModalOpen] = useState(false);
+  const [isScanningReplies, setIsScanningReplies] = useState(false);
+  const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<
+    { type: 'calendar'; booking: MeetingBookingRequest } | { type: 'sheets' } | null
+  >(null);
+  const [isRunningWorkspaceAction, setIsRunningWorkspaceAction] = useState(false);
+  const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
 
   // Live Google Maps Import/Audit Tracking
   const [importingPlaceIds, setImportingPlaceIds] = useState<Record<string, boolean>>({});
@@ -172,6 +196,9 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
       setDiscoveredLeads(Array.isArray(data.discoveredLeads) ? data.discoveredLeads : []);
       setRunLogs(Array.isArray(data.runLogs) ? data.runLogs : []);
       setRunningScheduleIds(Array.isArray(data.runningScheduleIds) ? data.runningScheduleIds : []);
+      setMeetingBookings(Array.isArray(data.meetingBookings) ? data.meetingBookings : []);
+      setProposals(data.proposals && typeof data.proposals === 'object' ? data.proposals : {});
+      setWorkspaceSync(data.workspaceSync && typeof data.workspaceSync === 'object' ? data.workspaceSync : {});
       setErrorBanner(null);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'حدث خطأ أثناء تحميل حالة المحرك.');
@@ -226,7 +253,9 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
       const res = await signInWithGoogleGmail();
       setGmailUserEmail(res.user.email || 'حساب Google متصل');
       setIsGmailConnected(true);
-      showNotice(`تم ربط حساب Gmail بنجاح (${res.user.email || ''}) — جاهز لإرسال عروض العملاء.`);
+      showNotice(
+        `تم ربط Google Workspace بنجاح (${res.user.email || ''}) — Gmail والتقويم و Google Sheets جاهزة للعمل.`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر تسجيل الدخول بحساب Google.';
       setErrorBanner(msg);
@@ -239,7 +268,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
     await signOutGmail();
     setGmailUserEmail(null);
     setIsGmailConnected(false);
-    showNotice('تم فصل حساب Gmail بأمان.');
+    showNotice('تم فصل حساب Google Workspace بأمان.');
   };
 
   const buildGmailDraftForLead = (lead: AutoDiscoveredLead): GmailOutboundDraft => {
@@ -264,7 +293,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
 
   const openSingleGmailSend = async (lead: AutoDiscoveredLead) => {
     if (!isGmailConnected) {
-      setErrorBanner('يرجى الضغط على زر «ربط Gmail للإرسال» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
+      setErrorBanner('يرجى الضغط على زر «ربط Google Workspace» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
       return;
     }
     setGmailDraftsToConfirm([buildGmailDraftForLead(lead)]);
@@ -273,7 +302,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
 
   const openBatchGmailSend = () => {
     if (!isGmailConnected) {
-      setErrorBanner('يرجى الضغط على زر «ربط Gmail للإرسال» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
+      setErrorBanner('يرجى الضغط على زر «ربط Google Workspace» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
       return;
     }
     if (readyForBatchGmail.length === 0) {
@@ -284,19 +313,175 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
     setIsGmailModalOpen(true);
   };
 
-  const handleGmailEmailSent = async (leadId: string, sentTo: string) => {
+  const handleGmailEmailSent = async (leadId: string, meta: GmailSentMeta) => {
     try {
       await fetch(`/api/autopilot/leads/${encodeURIComponent(leadId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ outreachStatus: 'sent', email: sentTo }),
+        body: JSON.stringify({
+          outreachStatus: 'sent',
+          email: meta.sentTo,
+          gmailThreadId: meta.threadId,
+          gmailMessageId: meta.messageId,
+          followUpStep: meta.followUpStep ?? 0,
+        }),
       });
       await fetchState(true);
       setSelectedLeadForModal((prev) =>
-        prev && prev.id === leadId ? { ...prev, outreachStatus: 'sent', email: sentTo } : prev
+        prev && prev.id === leadId
+          ? {
+              ...prev,
+              outreachStatus: 'sent',
+              email: meta.sentTo,
+              gmailThreadId: meta.threadId || prev.gmailThreadId,
+              gmailMessageId: meta.messageId || prev.gmailMessageId,
+              followUpStep: meta.followUpStep ?? prev.followUpStep ?? 0,
+            }
+          : prev
       );
     } catch {
       // keep UI optimistic
+    }
+  };
+
+  const handleScanGmailReplies = async () => {
+    if (!isGmailConnected) {
+      setErrorBanner('يرجى ربط حساب Google Workspace أولاً لفحص ردود العملاء عبر Gmail.');
+      return;
+    }
+    setIsScanningReplies(true);
+    setErrorBanner(null);
+    try {
+      const replies = await detectGmailRepliesForLeads(discoveredLeads, gmailUserEmail || '');
+      if (replies.length === 0) {
+        showNotice('تم فحص صندوق Gmail بنجاح — لا توجد ردود جديدة من العملاء المُرسل إليهم حالياً.');
+        return;
+      }
+      for (const reply of replies) {
+        await fetch(`/api/autopilot/leads/${encodeURIComponent(reply.leadId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            outreachStatus: 'replied',
+            lastReplySnippet: reply.snippet,
+            lastReplyAt: reply.replyDate,
+            gmailThreadId: reply.threadId,
+          }),
+        }).catch(() => {});
+      }
+      await fetchState(true);
+      showNotice(`تم رصد ${replies.length} رد جديد من عملاء عبر Gmail وتم تحديث حالتهم تلقائياً!`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'تعذر فحص ردود Gmail.');
+    } finally {
+      setIsScanningReplies(false);
+    }
+  };
+
+  const handleRequestCalendarBooking = (booking: MeetingBookingRequest) => {
+    if (!isGmailConnected) {
+      setErrorBanner('يرجى ربط حساب Google Workspace أولاً لإنشاء الموعد ورابط Google Meet.');
+      return;
+    }
+    setWorkspaceActionError(null);
+    setPendingWorkspaceAction({ type: 'calendar', booking });
+  };
+
+  const handleRequestSheetsSync = () => {
+    if (!isGmailConnected) {
+      setErrorBanner('يرجى ربط حساب Google Workspace أولاً لمزامنة العملاء مع Google Sheets.');
+      return;
+    }
+    setWorkspaceActionError(null);
+    setPendingWorkspaceAction({ type: 'sheets' });
+  };
+
+  const workspaceConfirmConfig = useMemo<WorkspaceConfirmConfig | null>(() => {
+    if (!pendingWorkspaceAction) return null;
+    if (pendingWorkspaceAction.type === 'calendar') {
+      const b = pendingWorkspaceAction.booking;
+      return {
+        kind: 'calendar',
+        title: 'تأكيد جدولة الاجتماع على Google Calendar',
+        description:
+          'سيتم إنشاء موعد رسمي في تقويم Google الخاص بك مع رابط Google Meet وإرسال دعوة تلقائية لبريد العميل.',
+        details: [
+          { label: 'اسم الشركة', value: b.businessName },
+          { label: 'العميل', value: `${b.contactName} (${b.contactEmail})` },
+          { label: 'التاريخ والوقت', value: `${b.preferredDate} — ${b.preferredTime}` },
+          { label: 'حساب التقويم', value: gmailUserEmail || 'Google Calendar الأساسي' },
+        ],
+        confirmLabel: 'تأكيد وإنشاء موعد Google Meet',
+      };
+    }
+    return {
+      kind: 'sheets',
+      title: workspaceSync.googleSheetId
+        ? 'تأكيد تحديث ملف Google Sheets'
+        : 'تأكيد إنشاء ومزامنة ملف Google Sheets',
+      description: workspaceSync.googleSheetId
+        ? 'سيتم تحديث صفوف جدول Google Sheets المرتبط بآخر بيانات العملاء وتقييمات الفحص ومرات فتح التقرير والاجتماعات.'
+        : 'سيتم إنشاء ملف Google Sheets جديد في حسابك وتصدير جميع العملاء والتقارير والاجتماعات إليه تلقائياً.',
+      details: [
+        { label: 'عدد العملاء للتصدير', value: `${discoveredLeads.length} شركة` },
+        { label: 'عدد طلبات الاجتماعات', value: `${meetingBookings.length} موعد` },
+        { label: 'الحساب المستخدم', value: gmailUserEmail || 'Google Workspace' },
+        {
+          label: 'الإجراء',
+          value: workspaceSync.googleSheetId ? 'تحديث الملف الحالي' : 'إنشاء جدول جديد',
+        },
+      ],
+      confirmLabel: workspaceSync.googleSheetId ? 'تأكيد وتحديث الجدول الآن' : 'تأكيد وإنشاء جدول Google Sheets',
+    };
+  }, [pendingWorkspaceAction, gmailUserEmail, workspaceSync.googleSheetId, discoveredLeads.length, meetingBookings.length]);
+
+  const handleConfirmWorkspaceAction = async () => {
+    if (!pendingWorkspaceAction) return;
+    setIsRunningWorkspaceAction(true);
+    setWorkspaceActionError(null);
+    try {
+      if (pendingWorkspaceAction.type === 'calendar') {
+        const booking = pendingWorkspaceAction.booking;
+        const created = await createGoogleCalendarMeeting(booking);
+        await fetch(`/api/autopilot/meetings/${encodeURIComponent(booking.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'scheduled',
+            calendarEventId: created.eventId,
+            calendarEventUrl: created.htmlLink,
+            meetLink: created.meetLink,
+          }),
+        });
+        await fetchState(true);
+        setPendingWorkspaceAction(null);
+        showNotice(`تم إنشاء اجتماع "${booking.businessName}" على Google Calendar وتوليد رابط Google Meet بنجاح!`);
+      } else {
+        const originUrl = typeof window !== 'undefined' ? window.location.origin : '';
+        const synced = await syncLeadsToGoogleSheets({
+          existingSheetId: workspaceSync.googleSheetId,
+          leads: discoveredLeads,
+          bookings: meetingBookings,
+          originUrl,
+        });
+        await fetch('/api/autopilot/workspace-sync', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            googleSheetId: synced.spreadsheetId,
+            googleSheetUrl: synced.spreadsheetUrl,
+          }),
+        });
+        await fetchState(true);
+        setPendingWorkspaceAction(null);
+        showNotice(`تمت مزامنة ${synced.rowsWritten} عميل بنجاح مع Google Sheets!`);
+      }
+    } catch (err) {
+      setWorkspaceActionError(
+        err instanceof Error ? err.message : 'تعذر تنفيذ العملية مع Google Workspace.'
+      );
+    } finally {
+      setIsRunningWorkspaceAction(false);
     }
   };
 
@@ -588,8 +773,12 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
     const inbound = discoveredLeads.filter((l) => l.source === 'inbound_magnet').length;
     const activeScheds = schedules.filter((s) => s.active).length;
     const unimported = discoveredLeads.filter((l) => !l.importedToCrm).length;
-    return { total, audited, inbound, activeScheds, unimported };
-  }, [discoveredLeads, schedules]);
+    const hotOpens = discoveredLeads.filter((l) => (l.reportOpenCount || 0) > 0).length;
+    const pendingMeetings = meetingBookings.filter((b) => b.status === 'pending').length;
+    const replied = discoveredLeads.filter((l) => l.outreachStatus === 'replied').length;
+    const automationAlertCount = hotOpens + pendingMeetings + replied;
+    return { total, audited, inbound, activeScheds, unimported, automationAlertCount };
+  }, [discoveredLeads, schedules, meetingBookings]);
 
   const promoCopyAr = `هل موقع شركتك أو نشاطك التجاري بيظهر في نتائج جوجل الأولى وفي إجابات الذكاء الاصطناعي؟\nاعمل فحص مجاني فوري لموقعك وحضورك الرقمي في أقل من دقيقة واحصل على تقرير فني بأهم نقاط التحسين اللي بتضاعف عملاءك:\n${leadMagnetUrl}`;
 
@@ -610,14 +799,14 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
           {isGmailConnected ? (
             <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs">
               <Mail className="w-4 h-4 text-emerald-400" />
-              <span className="text-emerald-300 font-semibold">Gmail متصل:</span>
+              <span className="text-emerald-300 font-semibold">Google متصل:</span>
               <span dir="ltr" className="text-slate-200 font-mono text-[11px] max-w-[170px] truncate">
                 {gmailUserEmail}
               </span>
               <button
                 type="button"
                 onClick={handleDisconnectGmail}
-                title="فصل Gmail"
+                title="فصل حساب Google"
                 className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -627,7 +816,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
             <GoogleSignInButton
               onClick={handleConnectGmail}
               disabled={isConnectingGmail}
-              label={isConnectingGmail ? 'جاري الربط...' : 'ربط Gmail (Sign in with Google)'}
+              label={isConnectingGmail ? 'جاري الربط...' : 'ربط Google Workspace (Sign in with Google)'}
             />
           )}
 
@@ -729,6 +918,21 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('automation')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+              activeTab === 'automation' ? 'bg-amber-600 text-white' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" />
+            <span>الأتمتة والمتابعة والاجتماعات</span>
+            {stats.automationAlertCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-black/25 font-mono text-[10px] font-bold">
+                {stats.automationAlertCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('schedules')}
             className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'schedules' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
@@ -772,6 +976,34 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
           onImportAndAuditPlaces={handleImportAndAuditMapsPlaces}
           importingPlaceIds={importingPlaceIds}
           importedPlaceIds={importedPlaceIds}
+        />
+      )}
+
+      {/* ==================== TAB 1.5: UNIFIED AUTOMATION HUB (5 AUTOMATIONS) ==================== */}
+      {activeTab === 'automation' && (
+        <AutomationHubTab
+          discoveredLeads={discoveredLeads}
+          meetingBookings={meetingBookings}
+          proposals={proposals}
+          workspaceSync={workspaceSync}
+          isWorkspaceConnected={isGmailConnected}
+          onConnectWorkspace={handleConnectGmail}
+          onRefreshState={() => fetchState(true)}
+          onOpenGmailConfirm={(drafts) => {
+            if (!isGmailConnected) {
+              setErrorBanner('يرجى ربط حساب Google Workspace أولاً قبل إرسال البريد عبر Gmail.');
+              return;
+            }
+            setGmailDraftsToConfirm(drafts);
+            setIsGmailModalOpen(true);
+          }}
+          onRequestCalendarBooking={handleRequestCalendarBooking}
+          onRequestSheetsSync={handleRequestSheetsSync}
+          onScanGmailReplies={handleScanGmailReplies}
+          isScanningReplies={isScanningReplies}
+          onOpenProposalPreview={(proposalId) => onOpenPublicPortal('proposal', proposalId)}
+          onShowNotice={showNotice}
+          onShowError={(msg) => setErrorBanner(msg)}
         />
       )}
 
@@ -1679,6 +1911,21 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
         onAuthExpired={() => {
           setIsGmailConnected(false);
           setGmailUserEmail(null);
+        }}
+      />
+
+      {/* Mandatory Explicit User Confirmation Modal before Google Calendar / Sheets Actions */}
+      <WorkspaceActionConfirmModal
+        isOpen={Boolean(pendingWorkspaceAction)}
+        config={workspaceConfirmConfig}
+        isBusy={isRunningWorkspaceAction}
+        errorMsg={workspaceActionError}
+        onConfirm={handleConfirmWorkspaceAction}
+        onCancel={() => {
+          if (!isRunningWorkspaceAction) {
+            setPendingWorkspaceAction(null);
+            setWorkspaceActionError(null);
+          }
         }}
       />
     </div>

@@ -10,9 +10,15 @@ import {
   normalizeDomainKey,
   type AutoDiscoveredLead,
   type AutoPilotSchedule,
+  type MeetingBookingRequest,
 } from './server/store.ts';
 import { discoverLiveBusinesses } from './server/liveDiscovery.ts';
 import { generateBusinessAuditReport } from './server/websiteAuditor.ts';
+import {
+  generateFollowUpEmail,
+  generateInteractiveProposal,
+  generateSuggestedReply,
+} from './server/automationAi.ts';
 import {
   auditSingleLeadById,
   getRunningScheduleIds,
@@ -38,6 +44,9 @@ async function startServer() {
       schedules: store.schedules,
       discoveredLeads: store.discoveredLeads,
       runLogs: store.runLogs,
+      meetingBookings: store.meetingBookings,
+      proposals: store.proposals,
+      workspaceSync: store.workspaceSync,
       runningScheduleIds: getRunningScheduleIds(),
       serverTime: new Date().toISOString(),
     });
@@ -421,6 +430,34 @@ async function startServer() {
       }
     }
 
+    const nextStep =
+      typeof req.body?.followUpStep === 'number'
+        ? Math.max(0, Math.min(5, Math.floor(req.body.followUpStep)))
+        : current.followUpStep;
+
+    let nextDue =
+      typeof req.body?.nextFollowUpDueAt === 'string'
+        ? sanitizeString(req.body.nextFollowUpDueAt, 40) || undefined
+        : current.nextFollowUpDueAt;
+
+    const nowIso = new Date().toISOString();
+    let nextLastSent = current.lastSentAt;
+    if (req.body?.outreachStatus === 'sent') {
+      nextLastSent = nowIso;
+      if (req.body?.nextFollowUpDueAt === undefined) {
+        const stepNum = typeof nextStep === 'number' ? nextStep : 0;
+        if (stepNum === 0) {
+          nextDue = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+        } else if (stepNum === 1) {
+          nextDue = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString();
+        } else {
+          nextDue = undefined;
+        }
+      }
+    } else if (req.body?.outreachStatus === 'replied') {
+      nextDue = undefined;
+    }
+
     const updated: AutoDiscoveredLead = {
       ...current,
       importedToCrm:
@@ -429,6 +466,33 @@ async function startServer() {
       websiteUrl: nextWebsite,
       email: typeof req.body?.email === 'string' ? sanitizeString(req.body.email, 140) || undefined : current.email,
       notes: typeof req.body?.notes === 'string' ? sanitizeString(req.body.notes, 500) : current.notes,
+      lastSentAt: nextLastSent,
+      gmailThreadId:
+        typeof req.body?.gmailThreadId === 'string'
+          ? sanitizeString(req.body.gmailThreadId, 120) || current.gmailThreadId
+          : current.gmailThreadId,
+      gmailMessageId:
+        typeof req.body?.gmailMessageId === 'string'
+          ? sanitizeString(req.body.gmailMessageId, 120) || current.gmailMessageId
+          : current.gmailMessageId,
+      followUpStep: nextStep,
+      nextFollowUpDueAt: nextDue,
+      lastReplySnippet:
+        typeof req.body?.lastReplySnippet === 'string'
+          ? sanitizeString(req.body.lastReplySnippet, 600)
+          : current.lastReplySnippet,
+      lastReplyAt:
+        typeof req.body?.lastReplyAt === 'string'
+          ? sanitizeString(req.body.lastReplyAt, 40)
+          : current.lastReplyAt,
+      suggestedReplySubject:
+        typeof req.body?.suggestedReplySubject === 'string'
+          ? sanitizeString(req.body.suggestedReplySubject, 200)
+          : current.suggestedReplySubject,
+      suggestedReplyBody:
+        typeof req.body?.suggestedReplyBody === 'string'
+          ? sanitizeString(req.body.suggestedReplyBody, 2500)
+          : current.suggestedReplyBody,
     };
 
     store.discoveredLeads[idx] = updated;
@@ -444,7 +508,348 @@ async function startServer() {
     return res.json({ ok: true });
   });
 
-  // ==================== Shareable Audit Report ====================
+  // ==================== Automation #2: Generate AI Follow-Up Email ====================
+  app.post('/api/autopilot/leads/:id/generate-followup', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const idx = store.discoveredLeads.findIndex((l) => l.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'العميل غير موجود.' });
+    }
+
+    const lead = store.discoveredLeads[idx];
+    const step = Math.max(1, Math.min(2, Number(req.body?.step) || (lead.followUpStep || 0) + 1));
+    const reportUrl = sanitizeString(req.body?.reportUrl, 300) || undefined;
+
+    try {
+      const generated = await generateFollowUpEmail({
+        businessName: lead.businessName,
+        category: lead.category,
+        city: lead.city,
+        topIssue: lead.topIssue,
+        step,
+        reportUrl,
+      });
+
+      const latest = readStore();
+      const targetIdx = latest.discoveredLeads.findIndex((l) => l.id === id);
+      if (targetIdx !== -1) {
+        latest.discoveredLeads[targetIdx] = {
+          ...latest.discoveredLeads[targetIdx],
+          followUpEmailSubject: generated.subject,
+          followUpEmailBody: generated.body,
+        };
+        writeStore(latest);
+        return res.json({ lead: latest.discoveredLeads[targetIdx], ...generated });
+      }
+      return res.json(generated);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تجهيز رسالة المتابعة.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // ==================== Automation #4: Suggest AI Reply to Prospect Gmail Reply ====================
+  app.post('/api/autopilot/leads/:id/suggest-reply', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const lead = store.discoveredLeads.find((l) => l.id === id);
+    if (!lead) {
+      return res.status(404).json({ error: 'العميل غير موجود.' });
+    }
+
+    const customerReplyText =
+      sanitizeString(req.body?.customerReplyText, 1200) || lead.lastReplySnippet || '';
+    if (!customerReplyText) {
+      return res.status(400).json({ error: 'لا يوجد نص رد من العميل لاقتراح رد عليه.' });
+    }
+
+    try {
+      const suggested = await generateSuggestedReply({
+        businessName: lead.businessName,
+        category: lead.category,
+        customerReplyText,
+        recommendedPackage: lead.recommendedPackage,
+      });
+
+      const latest = readStore();
+      const idx = latest.discoveredLeads.findIndex((l) => l.id === id);
+      if (idx !== -1) {
+        latest.discoveredLeads[idx] = {
+          ...latest.discoveredLeads[idx],
+          suggestedReplySubject: suggested.subject,
+          suggestedReplyBody: suggested.replyBody,
+        };
+        writeStore(latest);
+        return res.json({ lead: latest.discoveredLeads[idx], ...suggested });
+      }
+      return res.json(suggested);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر توليد الرد المقترح.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // ==================== Automation #5: Tailored Interactive Proposal ====================
+  app.post('/api/autopilot/leads/:id/generate-proposal', async (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const lead = store.discoveredLeads.find((l) => l.id === id);
+    if (!lead) {
+      return res.status(404).json({ error: 'العميل غير موجود.' });
+    }
+
+    const report = lead.auditReportId ? store.auditReports[lead.auditReportId] : undefined;
+    try {
+      const proposal = await generateInteractiveProposal({
+        leadId: lead.id,
+        businessName: lead.businessName,
+        category: lead.category,
+        city: lead.city,
+        country: lead.country,
+        healthScore: lead.healthScore,
+        criticalIssues: report?.criticalIssues || (lead.topIssue ? [lead.topIssue] : []),
+        recommendedPackage: lead.recommendedPackage,
+      });
+
+      const latest = readStore();
+      latest.proposals[proposal.id] = proposal;
+      const idx = latest.discoveredLeads.findIndex((l) => l.id === id);
+      if (idx !== -1) {
+        latest.discoveredLeads[idx] = {
+          ...latest.discoveredLeads[idx],
+          proposalId: proposal.id,
+        };
+      }
+      writeStore(latest);
+
+      return res.status(201).json({
+        proposal,
+        lead: idx !== -1 ? latest.discoveredLeads[idx] : lead,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر توليد عرض السعر التفاعلي.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/proposal/:id', (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const proposal = store.proposals[id];
+    if (!proposal) {
+      return res.status(404).json({ error: 'عرض السعر غير موجود.' });
+    }
+
+    if (req.query.track === '1') {
+      proposal.openCount = (proposal.openCount || 0) + 1;
+      proposal.lastOpenedAt = new Date().toISOString();
+      store.proposals[id] = proposal;
+      writeStore(store);
+    }
+
+    return res.json({ proposal });
+  });
+
+  app.post('/api/proposal/:id/accept', (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const acceptedByName = sanitizeString(req.body?.acceptedByName, 120);
+    const acceptedPackageName = sanitizeString(req.body?.acceptedPackageName, 140);
+
+    if (!acceptedByName || !acceptedPackageName) {
+      return res.status(400).json({ error: 'يرجى إدخال اسمك واختيار الباقة المطلوبة.' });
+    }
+
+    const store = readStore();
+    const proposal = store.proposals[id];
+    if (!proposal) {
+      return res.status(404).json({ error: 'عرض السعر غير موجود.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    proposal.acceptedAt = nowIso;
+    proposal.acceptedByName = acceptedByName;
+    proposal.acceptedPackageName = acceptedPackageName;
+    store.proposals[id] = proposal;
+
+    if (proposal.leadId) {
+      const idx = store.discoveredLeads.findIndex((l) => l.id === proposal.leadId);
+      if (idx !== -1) {
+        store.discoveredLeads[idx] = {
+          ...store.discoveredLeads[idx],
+          outreachStatus: 'replied',
+          isHotOpened: true,
+          notes: `وافق العميل (${acceptedByName}) على باقة: ${acceptedPackageName}`,
+        };
+      }
+    }
+
+    store.runLogs = [
+      {
+        id: `log-${crypto.randomBytes(4).toString('hex')}`,
+        scheduleName: `موافقة عميل على عرض سعر: ${proposal.businessName}`,
+        trigger: 'inbound_magnet',
+        startedAt: nowIso,
+        finishedAt: nowIso,
+        discoveredCount: 0,
+        auditedCount: 0,
+        status: 'success',
+        message: `العميل ${acceptedByName} من "${proposal.businessName}" اعتمد باقة "${acceptedPackageName}".`,
+      },
+      ...store.runLogs,
+    ];
+
+    writeStore(store);
+    return res.json({ proposal });
+  });
+
+  // ==================== Automation #3: Public & Internal Meeting Bookings ====================
+  app.post('/api/public/book-meeting', (req, res) => {
+    const businessName = sanitizeString(req.body?.businessName, 140);
+    const contactName = sanitizeString(req.body?.contactName, 100);
+    const contactEmail = sanitizeString(req.body?.contactEmail, 140);
+    const contactPhone = sanitizeString(req.body?.contactPhone, 40) || undefined;
+    const preferredDate = sanitizeString(req.body?.preferredDate, 20);
+    const preferredTime = sanitizeString(req.body?.preferredTime, 20);
+    const notes = sanitizeString(req.body?.notes, 400) || undefined;
+    const reportId = sanitizeString(req.body?.reportId, 60) || undefined;
+    const leadIdInput = sanitizeString(req.body?.leadId, 60) || undefined;
+
+    if (!businessName || !contactName || !contactEmail || !preferredDate || !preferredTime) {
+      return res.status(400).json({
+        error: 'يرجى إدخال الاسم والبريد الإلكتروني والتاريخ والوقت المناسب للاجتماع.',
+      });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+      return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح.' });
+    }
+
+    const store = readStore();
+    let matchedLeadId = leadIdInput;
+    if (!matchedLeadId && reportId) {
+      const found = store.discoveredLeads.find((l) => l.auditReportId === reportId);
+      if (found) matchedLeadId = found.id;
+    }
+
+    const nowIso = new Date().toISOString();
+    const booking: MeetingBookingRequest = {
+      id: `meet-${crypto.randomBytes(5).toString('hex')}`,
+      leadId: matchedLeadId,
+      reportId,
+      businessName,
+      contactName,
+      contactEmail,
+      contactPhone,
+      preferredDate,
+      preferredTime,
+      notes,
+      status: 'pending_calendar',
+      createdAt: nowIso,
+    };
+
+    store.meetingBookings = [booking, ...store.meetingBookings];
+
+    if (matchedLeadId) {
+      const idx = store.discoveredLeads.findIndex((l) => l.id === matchedLeadId);
+      if (idx !== -1) {
+        store.discoveredLeads[idx] = {
+          ...store.discoveredLeads[idx],
+          outreachStatus: 'replied',
+          isHotOpened: true,
+          email: store.discoveredLeads[idx].email || contactEmail,
+          contactName: store.discoveredLeads[idx].contactName || contactName,
+        };
+      }
+    }
+
+    store.runLogs = [
+      {
+        id: `log-${crypto.randomBytes(4).toString('hex')}`,
+        scheduleName: `طلب حجز اجتماع: ${businessName}`,
+        trigger: 'inbound_magnet',
+        startedAt: nowIso,
+        finishedAt: nowIso,
+        discoveredCount: 0,
+        auditedCount: 0,
+        status: 'success',
+        message: `طلب اجتماع جديد من ${contactName} (${businessName}) يوم ${preferredDate} الساعة ${preferredTime}.`,
+      },
+      ...store.runLogs,
+    ];
+
+    writeStore(store);
+    return res.status(201).json({ booking });
+  });
+
+  app.patch('/api/autopilot/meetings/:id', (req, res) => {
+    const id = sanitizeString(req.params.id, 60);
+    const store = readStore();
+    const idx = store.meetingBookings.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'طلب الاجتماع غير موجود.' });
+    }
+
+    const current = store.meetingBookings[idx];
+    const allowedStatus = new Set(['pending_calendar', 'scheduled', 'cancelled']);
+    const nextStatus =
+      typeof req.body?.status === 'string' && allowedStatus.has(req.body.status)
+        ? (req.body.status as MeetingBookingRequest['status'])
+        : current.status;
+
+    const validateGoogleUrl = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string' || !raw.trim()) return undefined;
+      try {
+        const u = new URL(raw.trim());
+        if (u.protocol === 'https:') return u.toString();
+      } catch {}
+      return undefined;
+    };
+
+    const updated: MeetingBookingRequest = {
+      ...current,
+      status: nextStatus,
+      calendarEventId:
+        typeof req.body?.calendarEventId === 'string'
+          ? sanitizeString(req.body.calendarEventId, 160) || current.calendarEventId
+          : current.calendarEventId,
+      calendarEventUrl: validateGoogleUrl(req.body?.calendarEventUrl) || current.calendarEventUrl,
+      meetLink: validateGoogleUrl(req.body?.meetLink) || current.meetLink,
+    };
+
+    store.meetingBookings[idx] = updated;
+    writeStore(store);
+    return res.json({ booking: updated });
+  });
+
+  // ==================== Automation #5: Google Sheets Sync Metadata ====================
+  app.patch('/api/autopilot/workspace-sync', (req, res) => {
+    const store = readStore();
+    const sheetId = sanitizeString(req.body?.googleSheetId, 160);
+    const rawUrl = sanitizeString(req.body?.googleSheetUrl, 300);
+
+    let safeUrl = store.workspaceSync.googleSheetUrl;
+    if (rawUrl) {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === 'https:' && parsed.hostname.endsWith('google.com')) {
+          safeUrl = parsed.toString();
+        }
+      } catch {
+        return res.status(400).json({ error: 'رابط Google Sheet غير صالح.' });
+      }
+    }
+
+    store.workspaceSync = {
+      googleSheetId: sheetId || store.workspaceSync.googleSheetId,
+      googleSheetUrl: safeUrl,
+      lastSheetSyncAt: new Date().toISOString(),
+    };
+    writeStore(store);
+    return res.json({ workspaceSync: store.workspaceSync });
+  });
+
+  // ==================== Shareable Audit Report (+ Automation #1 Open Tracking) ====================
   app.get('/api/audit-report/:id', (req, res) => {
     const id = sanitizeString(req.params.id, 60);
     const store = readStore();
@@ -452,6 +857,39 @@ async function startServer() {
     if (!report) {
       return res.status(404).json({ error: 'تقرير الفحص غير موجود.' });
     }
+
+    if (req.query.track === '1') {
+      const leadIdx = store.discoveredLeads.findIndex((l) => l.auditReportId === id);
+      if (leadIdx !== -1) {
+        const nowIso = new Date().toISOString();
+        const current = store.discoveredLeads[leadIdx];
+        const nextCount = (current.reportOpenCount || 0) + 1;
+        store.discoveredLeads[leadIdx] = {
+          ...current,
+          reportOpenCount: nextCount,
+          lastReportOpenedAt: nowIso,
+          isHotOpened: true,
+        };
+        if (nextCount === 1 || nextCount % 3 === 0) {
+          store.runLogs = [
+            {
+              id: `log-${crypto.randomBytes(4).toString('hex')}`,
+              scheduleName: `تنبيه فتح تقرير: ${current.businessName}`,
+              trigger: 'inbound_magnet',
+              startedAt: nowIso,
+              finishedAt: nowIso,
+              discoveredCount: 0,
+              auditedCount: 0,
+              status: 'success',
+              message: `العميل "${current.businessName}" فتح رابط تقرير الفحص الآن (إجمالي الفتحات: ${nextCount}).`,
+            },
+            ...store.runLogs,
+          ];
+        }
+        writeStore(store);
+      }
+    }
+
     return res.json({ report });
   });
 

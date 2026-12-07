@@ -17,6 +17,14 @@ export interface GmailOutboundDraft {
   subject: string;
   body: string;
   reportUrl?: string;
+  followUpStep?: number;
+}
+
+export interface GmailSentMeta {
+  sentTo: string;
+  messageId?: string;
+  threadId?: string;
+  followUpStep?: number;
 }
 
 interface GmailSendConfirmModalProps {
@@ -24,7 +32,7 @@ interface GmailSendConfirmModalProps {
   senderEmail: string;
   drafts: GmailOutboundDraft[];
   onClose: () => void;
-  onEmailSent: (leadId: string, sentTo: string) => void;
+  onEmailSent: (leadId: string, meta: GmailSentMeta) => void;
   onAuthExpired?: () => void;
 }
 
@@ -107,13 +115,18 @@ export const GmailSendConfirmModal: React.FC<GmailSendConfirmModalProps> = ({
       setTotalToSend(1);
       setProgressIndex(1);
       try {
-        await sendGmailEmail({
+        const sentRes = await sendGmailEmail({
           to: singleTo.trim(),
           subject: singleSubject.trim(),
           body: singleBody.trim(),
         });
         setResults({ [target.leadId]: { status: 'sent' } });
-        onEmailSent(target.leadId, singleTo.trim());
+        onEmailSent(target.leadId, {
+          sentTo: singleTo.trim(),
+          messageId: sentRes.messageId,
+          threadId: sentRes.threadId,
+          followUpStep: target.followUpStep,
+        });
         setFinished(true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'تعذر إرسال الرسالة عبر Gmail.';
@@ -141,7 +154,7 @@ export const GmailSendConfirmModal: React.FC<GmailSendConfirmModalProps> = ({
       const draft = selectedBatchDrafts[i];
       setProgressIndex(i + 1);
       try {
-        await sendGmailEmail({
+        const sentRes = await sendGmailEmail({
           to: draft.to.trim(),
           subject: draft.subject.trim(),
           body: draft.body.trim(),
@@ -150,7 +163,12 @@ export const GmailSendConfirmModal: React.FC<GmailSendConfirmModalProps> = ({
           ...prev,
           [draft.leadId]: { status: 'sent' },
         }));
-        onEmailSent(draft.leadId, draft.to.trim());
+        onEmailSent(draft.leadId, {
+          sentTo: draft.to.trim(),
+          messageId: sentRes.messageId,
+          threadId: sentRes.threadId,
+          followUpStep: draft.followUpStep,
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'فشل الإرسال';
         setResults((prev) => ({

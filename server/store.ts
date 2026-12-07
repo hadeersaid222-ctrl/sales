@@ -74,6 +74,78 @@ export interface AutoDiscoveredLead {
   importedToCrm: boolean;
   outreachStatus: 'new' | 'copied' | 'sent' | 'replied';
   notes?: string;
+  // Automation #1: Report open tracking
+  reportOpenCount?: number;
+  lastReportOpenedAt?: string;
+  isHotOpened?: boolean;
+  // Automation #2: Follow-up sequences
+  lastSentAt?: string;
+  gmailThreadId?: string;
+  gmailMessageId?: string;
+  followUpStep?: number;
+  nextFollowUpDueAt?: string;
+  followUpEmailSubject?: string;
+  followUpEmailBody?: string;
+  // Automation #4: Reply detection
+  lastReplySnippet?: string;
+  lastReplyAt?: string;
+  suggestedReplySubject?: string;
+  suggestedReplyBody?: string;
+  // Automation #5: Tailored interactive proposal
+  proposalId?: string;
+}
+
+export interface MeetingBookingRequest {
+  id: string;
+  leadId?: string;
+  reportId?: string;
+  businessName: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone?: string;
+  preferredDate: string;
+  preferredTime: string;
+  notes?: string;
+  status: 'pending_calendar' | 'scheduled' | 'cancelled';
+  calendarEventId?: string;
+  calendarEventUrl?: string;
+  meetLink?: string;
+  createdAt: string;
+}
+
+export interface ProposalPackage {
+  name: string;
+  priceLabel: string;
+  duration: string;
+  deliverables: string[];
+  recommended?: boolean;
+}
+
+export interface ClientProposal {
+  id: string;
+  leadId?: string;
+  businessName: string;
+  category: string;
+  city: string;
+  country: string;
+  createdAt: string;
+  headlineAr: string;
+  executiveSummaryAr: string;
+  goalsAr: string[];
+  packages: ProposalPackage[];
+  timelineAr: string[];
+  callToActionAr: string;
+  openCount: number;
+  lastOpenedAt?: string;
+  acceptedAt?: string;
+  acceptedByName?: string;
+  acceptedPackageName?: string;
+}
+
+export interface WorkspaceSyncMeta {
+  googleSheetId?: string;
+  googleSheetUrl?: string;
+  lastSheetSyncAt?: string;
 }
 
 export interface AutoPilotSchedule {
@@ -112,6 +184,9 @@ export interface AutoPilotStoreData {
   discoveredLeads: AutoDiscoveredLead[];
   auditReports: Record<string, ClientAuditReport>;
   runLogs: AutoPilotRunLog[];
+  meetingBookings: MeetingBookingRequest[];
+  proposals: Record<string, ClientProposal>;
+  workspaceSync: WorkspaceSyncMeta;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -158,6 +233,9 @@ function createDefaultStore(): AutoPilotStoreData {
     discoveredLeads: [],
     auditReports: {},
     runLogs: [],
+    meetingBookings: [],
+    proposals: {},
+    workspaceSync: {},
   };
 }
 
@@ -185,6 +263,10 @@ export function readStore(): AutoPilotStoreData {
       discoveredLeads: Array.isArray(parsed.discoveredLeads) ? parsed.discoveredLeads : [],
       auditReports: parsed.auditReports && typeof parsed.auditReports === 'object' ? parsed.auditReports : {},
       runLogs: Array.isArray(parsed.runLogs) ? parsed.runLogs : [],
+      meetingBookings: Array.isArray(parsed.meetingBookings) ? parsed.meetingBookings : [],
+      proposals: parsed.proposals && typeof parsed.proposals === 'object' ? parsed.proposals : {},
+      workspaceSync:
+        parsed.workspaceSync && typeof parsed.workspaceSync === 'object' ? parsed.workspaceSync : {},
     };
   } catch (err) {
     console.error('Failed to read autopilot store, initializing fresh store:', err);
@@ -200,6 +282,9 @@ export function writeStore(data: AutoPilotStoreData): void {
     discoveredLeads: data.discoveredLeads.slice(0, 500),
     auditReports: data.auditReports,
     runLogs: data.runLogs.slice(0, 100),
+    meetingBookings: (data.meetingBookings || []).slice(0, 200),
+    proposals: data.proposals || {},
+    workspaceSync: data.workspaceSync || {},
   };
   const tmpPath = path.resolve(DATA_DIR, `autopilot-store.${Date.now()}.tmp`);
   if (!tmpPath.startsWith(DATA_DIR + path.sep)) {

@@ -8,7 +8,14 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.send'];
+export const GMAIL_SCOPES = [
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/spreadsheets',
+];
+
+export const WORKSPACE_SCOPES = GMAIL_SCOPES;
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -18,7 +25,7 @@ for (const scope of GMAIL_SCOPES) {
   provider.addScope(scope);
 }
 provider.setCustomParameters({
-  prompt: 'select_account',
+  prompt: 'select_account consent',
 });
 
 // Strict in-memory token cache (never persisted to localStorage or sessionStorage)

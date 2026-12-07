@@ -19,6 +19,7 @@ import { ExcelFollowUpRemindersView } from './components/tools/ExcelFollowUpRemi
 import { MarketingSalesIdeasView } from './components/tools/MarketingSalesIdeasView';
 import { AutoPilotEngineView } from './components/tools/AutoPilotEngineView';
 import { PublicAuditPortalView } from './components/public/PublicAuditPortalView';
+import { PublicProposalView } from './components/public/PublicProposalView';
 import { LoginPortalView } from './components/LoginPortalView';
 
 // Admin Views
@@ -57,7 +58,7 @@ import {
   initialActivityLogs 
 } from './data/mockData';
 import { INITIAL_EXCEL_SCHEDULES } from './utils/excelReminderParser';
-import { Lead, LeadStatus, Campaign, AudienceList, ActiveView, AutoDiscoveredLead } from './types';
+import { Lead, LeadStatus, Campaign, AudienceList, ActiveView, AutoDiscoveredLead, MeetingBookingRequest } from './types';
 import { ShieldCheck, Activity, Send } from 'lucide-react';
 import { useEffect } from 'react';
 
@@ -122,9 +123,9 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
-  // Public standalone portal state (?page=free_audit or ?page=audit_report&id=...)
+  // Public standalone portal state (?page=free_audit, ?page=audit_report&id=..., or ?page=proposal&id=...)
   const [publicPortal, setPublicPortal] = useState<{
-    mode: 'free_audit' | 'audit_report';
+    mode: 'free_audit' | 'audit_report' | 'proposal';
     reportId?: string;
     openedFromApp?: boolean;
   } | null>(() => {
@@ -137,6 +138,10 @@ export default function App() {
       if (page === 'audit_report') {
         const id = params.get('id') || undefined;
         return { mode: 'audit_report', reportId: id, openedFromApp: false };
+      }
+      if (page === 'proposal') {
+        const id = params.get('id') || undefined;
+        return { mode: 'proposal', reportId: id, openedFromApp: false };
       }
     } catch {}
     return null;
@@ -152,6 +157,10 @@ export default function App() {
     }
     if (page === 'audit_report') {
       setPublicPortal({ mode: 'audit_report', reportId: params.get('id') || undefined, openedFromApp: false });
+      return;
+    }
+    if (page === 'proposal') {
+      setPublicPortal({ mode: 'proposal', reportId: params.get('id') || undefined, openedFromApp: false });
       return;
     }
     if (params.get('view') === 'dashboard' || params.get('dashboard') === 'true') {
@@ -272,18 +281,58 @@ export default function App() {
         const discovered: AutoDiscoveredLead[] = Array.isArray(data?.discoveredLeads)
           ? data.discoveredLeads
           : [];
+        const bookings: MeetingBookingRequest[] = Array.isArray(data?.meetingBookings)
+          ? data.meetingBookings
+          : [];
+        if (cancelled) return;
+
         const pendingInbound = discovered.filter(
           (item) => item.source === 'inbound_magnet' && !item.importedToCrm
         );
-        if (pendingInbound.length === 0 || cancelled) return;
+        const repliedLeadIds = new Set(
+          discovered
+            .filter((item) => item.outreachStatus === 'replied')
+            .map((item) => `crm-${item.id}`)
+        );
+        const bookedLeadIds = new Set(
+          bookings
+            .filter((b) => Boolean(b.leadId))
+            .map((b) => `crm-${b.leadId}`)
+        );
 
         const today = new Date().toISOString().split('T')[0];
+
         setLeads((prev) => {
+          let changed = false;
           const existingIds = new Set(prev.map((l) => l.id));
+
+          // 1. Update statuses for replied prospects & booked meetings
+          const updated = prev.map((l) => {
+            if (
+              bookedLeadIds.has(l.id) &&
+              (l.status === 'new' || l.status === 'review_queue' || l.status === 'contacted' || l.status === 'negotiating')
+            ) {
+              changed = true;
+              return { ...l, status: 'meeting_scheduled' as LeadStatus, lastActivityDate: today };
+            }
+            if (
+              repliedLeadIds.has(l.id) &&
+              (l.status === 'new' || l.status === 'review_queue' || l.status === 'contacted')
+            ) {
+              changed = true;
+              return { ...l, status: 'negotiating' as LeadStatus, lastActivityDate: today };
+            }
+            return l;
+          });
+
           const toAdd: Lead[] = [];
+
+          // 2. Add new inbound magnet leads
           for (const item of pendingInbound) {
             const crmId = `crm-${item.id}`;
             if (existingIds.has(crmId)) continue;
+            existingIds.add(crmId);
+            changed = true;
             toAdd.push({
               id: crmId,
               name: item.contactName || item.businessName,
@@ -298,7 +347,7 @@ export default function App() {
               leadScore: 95,
               qualityTier: 'hot',
               source: 'inbound_audit_magnet',
-              status: 'new',
+              status: bookedLeadIds.has(crmId) ? 'meeting_scheduled' : 'new',
               createdAt: today,
               lastActivityDate: today,
               serviceType: 'seo_geo',
@@ -315,7 +364,47 @@ export default function App() {
               ],
             });
           }
-          return toAdd.length > 0 ? [...toAdd, ...prev] : prev;
+
+          // 3. Add meeting booking leads that are not yet in CRM
+          for (const booking of bookings) {
+            const crmId = booking.leadId ? `crm-${booking.leadId}` : `crm-meeting-${booking.id}`;
+            if (existingIds.has(crmId)) continue;
+            existingIds.add(crmId);
+            changed = true;
+            toAdd.push({
+              id: crmId,
+              name: booking.contactName || booking.businessName,
+              businessName: booking.businessName,
+              phone: booking.contactPhone || 'حجز موعد من التقرير',
+              email: booking.contactEmail,
+              gender: 'other',
+              location: 'طلب اجتماع عبر التقرير',
+              governorate: 'مصر',
+              work: 'عميل طلب مكالمة استشارية',
+              interest: `اجتماع مقترح: ${booking.preferredDate} الساعة ${booking.preferredTime}`,
+              leadScore: 98,
+              qualityTier: 'hot',
+              source: 'inbound_audit_magnet',
+              status: 'meeting_scheduled',
+              createdAt: today,
+              lastActivityDate: today,
+              serviceType: 'seo_geo',
+              interactionSnippet: booking.notes || `طلب مكالمة استشارية 15 دقيقة (${booking.preferredDate} ${booking.preferredTime})`,
+              consentOptIn: true,
+              notes: [
+                {
+                  id: `note-meet-${booking.id}`,
+                  author: 'أتمتة حجز المواعيد',
+                  text: `طلب مكالمة استشارية بتاريخ ${booking.preferredDate} الساعة ${booking.preferredTime}.${booking.meetLink ? ` رابط Google Meet: ${booking.meetLink}` : ''}`,
+                  createdAt: new Date().toLocaleString('ar-EG'),
+                  tag: 'Meeting Request',
+                },
+              ],
+            });
+          }
+
+          if (!changed) return prev;
+          return toAdd.length > 0 ? [...toAdd, ...updated] : updated;
         });
 
         for (const item of pendingInbound) {
@@ -500,8 +589,16 @@ export default function App() {
     setCreditsCount(prev => prev + amount);
   };
 
-  // Public standalone Lead Magnet / Shareable Client Audit Report portal (no login required)
+  // Public standalone portals: Lead Magnet, Shareable Audit Report, or Interactive Client Proposal
   if (publicPortal) {
+    if (publicPortal.mode === 'proposal') {
+      return (
+        <PublicProposalView
+          proposalId={publicPortal.reportId}
+          onBackToApp={publicPortal.openedFromApp ? () => setPublicPortal(null) : undefined}
+        />
+      );
+    }
     return (
       <PublicAuditPortalView
         mode={publicPortal.mode}
