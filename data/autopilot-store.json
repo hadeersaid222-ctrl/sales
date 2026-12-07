@@ -1,0 +1,40 @@
+{
+  "schedules": [
+    {
+      "id": "sched-default-1",
+      "name": "شركات مبيدات ومكافحة حشرات - القاهرة والإسكندرية",
+      "industry": "شركات مبيدات زراعية ومكافحة حشرات",
+      "city": "القاهرة",
+      "country": "مصر",
+      "intervalMinutes": 360,
+      "maxResultsPerRun": 6,
+      "autoAudit": true,
+      "active": false,
+      "createdAt": "2026-12-07T11:50:36.950Z",
+      "nextRunAt": "2026-12-07T12:50:36.950Z",
+      "totalDiscovered": 0,
+      "runsCount": 0
+    },
+    {
+      "id": "sched-default-2",
+      "name": "عيادات ومراكز أسنان وتجميل - الرياض",
+      "industry": "عيادات طب وتجميل الأسنان",
+      "city": "الرياض",
+      "country": "السعودية",
+      "intervalMinutes": 720,
+      "maxResultsPerRun": 6,
+      "autoAudit": true,
+      "active": false,
+      "createdAt": "2026-12-07T11:50:36.950Z",
+      "nextRunAt": "2026-12-07T14:50:36.950Z",
+      "totalDiscovered": 0,
+      "runsCount": 0
+    }
+  ],
+  "discoveredLeads": [],
+  "auditReports": {},
+  "runLogs": [],
+  "meetingBookings": [],
+  "proposals": {},
+  "workspaceSync": {}
+}

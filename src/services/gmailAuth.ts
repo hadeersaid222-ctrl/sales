@@ -64,6 +64,24 @@ export const signInWithGoogleGmail = async (): Promise<{
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error(
+        'تم إغلاق نافذة تسجيل الدخول قبل إتمام الربط. يرجى إعادة المحاولة واختيار حساب Google والموافقة على الصلاحيات دون إغلاق النافذة.'
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'المتصفح منع فتح نافذة تسجيل الدخول المنبثقة. يرجى السماح بالنوافذ المنبثقة (Popups) لهذا الموقع أو فتح التطبيق في تبويب مستقل والمحاولة مرة أخرى.'
+      );
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        'النطاق الحالي غير مصرح به في إعدادات مصادقة Firebase. يرجى تحديث الصفحة والمحاولة من رابط التطبيق المعتمد.'
+      );
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
