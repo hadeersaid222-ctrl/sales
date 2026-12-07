@@ -22,6 +22,9 @@ import {
   ShieldCheck,
   Sparkles,
   ArrowUpRight,
+  Send,
+  MapPin,
+  LogOut,
 } from 'lucide-react';
 import type {
   AutoDiscoveredLead,
@@ -30,6 +33,21 @@ import type {
   ClientAuditReport,
   Lead,
 } from '../../types';
+import {
+  GoogleMapsLiveProspector,
+  type LiveMapsPlaceItem,
+} from './GoogleMapsLiveProspector';
+import { GoogleSignInButton } from '../common/GoogleSignInButton';
+import {
+  GmailSendConfirmModal,
+  type GmailOutboundDraft,
+} from '../modals/GmailSendConfirmModal';
+import {
+  initGmailAuth,
+  isValidEmailAddress,
+  signInWithGoogleGmail,
+  signOutGmail,
+} from '../../services/gmailAuth';
 
 interface AutoPilotEngineViewProps {
   leads: Lead[];
@@ -75,7 +93,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   onImportLeads,
   onOpenPublicPortal,
 }) => {
-  const [activeTab, setActiveTab] = useState<'leads' | 'schedules' | 'magnet' | 'logs'>('leads');
+  const [activeTab, setActiveTab] = useState<'maps' | 'leads' | 'schedules' | 'magnet' | 'logs'>('maps');
   const [schedules, setSchedules] = useState<AutoPilotSchedule[]>([]);
   const [discoveredLeads, setDiscoveredLeads] = useState<AutoDiscoveredLead[]>([]);
   const [runLogs, setRunLogs] = useState<AutoPilotRunLog[]>([]);
@@ -113,6 +131,31 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   const [selectedAuditReport, setSelectedAuditReport] = useState<ClientAuditReport | null>(null);
   const [isLoadingReport, setIsLoadingReport] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Gmail OAuth & Confirmation Modal State
+  const [gmailUserEmail, setGmailUserEmail] = useState<string | null>(null);
+  const [isGmailConnected, setIsGmailConnected] = useState(false);
+  const [isConnectingGmail, setIsConnectingGmail] = useState(false);
+  const [gmailDraftsToConfirm, setGmailDraftsToConfirm] = useState<GmailOutboundDraft[]>([]);
+  const [isGmailModalOpen, setIsGmailModalOpen] = useState(false);
+
+  // Live Google Maps Import/Audit Tracking
+  const [importingPlaceIds, setImportingPlaceIds] = useState<Record<string, boolean>>({});
+  const [locallyImportedPlaceIds, setLocallyImportedPlaceIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const unsubscribe = initGmailAuth(
+      (user) => {
+        setGmailUserEmail(user.email || 'حساب Google متصل');
+        setIsGmailConnected(true);
+      },
+      () => {
+        setGmailUserEmail(null);
+        setIsGmailConnected(false);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   const showNotice = useCallback((msg: string) => {
     setNoticeBanner(msg);
@@ -157,6 +200,137 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
   const buildShareReportUrl = (reportId: string) => {
     if (typeof window === 'undefined') return `/?page=audit_report&id=${reportId}`;
     return `${window.location.origin}/?page=audit_report&id=${encodeURIComponent(reportId)}`;
+  };
+
+  const importedPlaceIds = useMemo(() => {
+    const map: Record<string, boolean> = { ...locallyImportedPlaceIds };
+    for (const l of discoveredLeads) {
+      if (l.placeId) map[l.placeId] = true;
+    }
+    return map;
+  }, [discoveredLeads, locallyImportedPlaceIds]);
+
+  const readyForBatchGmail = useMemo(() => {
+    return discoveredLeads.filter(
+      (l) =>
+        l.auditStatus === 'completed' &&
+        l.outreachStatus !== 'sent' &&
+        Boolean(l.email && isValidEmailAddress(l.email))
+    );
+  }, [discoveredLeads]);
+
+  const handleConnectGmail = async () => {
+    setIsConnectingGmail(true);
+    setErrorBanner(null);
+    try {
+      const res = await signInWithGoogleGmail();
+      setGmailUserEmail(res.user.email || 'حساب Google متصل');
+      setIsGmailConnected(true);
+      showNotice(`تم ربط حساب Gmail بنجاح (${res.user.email || ''}) — جاهز لإرسال عروض العملاء.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تسجيل الدخول بحساب Google.';
+      setErrorBanner(msg);
+    } finally {
+      setIsConnectingGmail(false);
+    }
+  };
+
+  const handleDisconnectGmail = async () => {
+    await signOutGmail();
+    setGmailUserEmail(null);
+    setIsGmailConnected(false);
+    showNotice('تم فصل حساب Gmail بأمان.');
+  };
+
+  const buildGmailDraftForLead = (lead: AutoDiscoveredLead): GmailOutboundDraft => {
+    const reportUrl = lead.auditReportId ? buildShareReportUrl(lead.auditReportId) : undefined;
+    const baseBody =
+      lead.personalizedEmailBody ||
+      `مرحباً فريق ${lead.businessName}،\n\nأجرينا فحصاً تقنياً سريعاً لحضوركم الرقمي وموقعكم، ووجدنا فرصاً واضحة لزيادة عملائكم من محركات البحث.`;
+    const fullBody = reportUrl
+      ? `${baseBody}\n\nرابط تقرير الفحص الفني المجاني الخاص بشركتكم:\n${reportUrl}`
+      : baseBody;
+    return {
+      leadId: lead.id,
+      businessName: lead.businessName,
+      to: lead.email || '',
+      subject:
+        lead.personalizedEmailSubject ||
+        `تقرير فحص رقمي مجاني لشركة ${lead.businessName}`,
+      body: fullBody,
+      reportUrl,
+    };
+  };
+
+  const openSingleGmailSend = async (lead: AutoDiscoveredLead) => {
+    if (!isGmailConnected) {
+      setErrorBanner('يرجى الضغط على زر «ربط Gmail للإرسال» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
+      return;
+    }
+    setGmailDraftsToConfirm([buildGmailDraftForLead(lead)]);
+    setIsGmailModalOpen(true);
+  };
+
+  const openBatchGmailSend = () => {
+    if (!isGmailConnected) {
+      setErrorBanner('يرجى الضغط على زر «ربط Gmail للإرسال» في الأعلى أولاً لتسجيل الدخول بحساب Google.');
+      return;
+    }
+    if (readyForBatchGmail.length === 0) {
+      setErrorBanner('لا توجد شركات مفحوصة تحتوي على بريد إلكتروني جاهز للإرسال حالياً.');
+      return;
+    }
+    setGmailDraftsToConfirm(readyForBatchGmail.map(buildGmailDraftForLead));
+    setIsGmailModalOpen(true);
+  };
+
+  const handleGmailEmailSent = async (leadId: string, sentTo: string) => {
+    try {
+      await fetch(`/api/autopilot/leads/${encodeURIComponent(leadId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outreachStatus: 'sent', email: sentTo }),
+      });
+      await fetchState(true);
+      setSelectedLeadForModal((prev) =>
+        prev && prev.id === leadId ? { ...prev, outreachStatus: 'sent', email: sentTo } : prev
+      );
+    } catch {
+      // keep UI optimistic
+    }
+  };
+
+  const handleImportAndAuditMapsPlaces = async (places: LiveMapsPlaceItem[]) => {
+    const nextBusy: Record<string, boolean> = {};
+    for (const p of places) nextBusy[p.placeId] = true;
+    setImportingPlaceIds((prev) => ({ ...prev, ...nextBusy }));
+    setErrorBanner(null);
+
+    try {
+      const res = await fetch('/api/autopilot/import-maps-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ places }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'تعذر استيراد وفحص الشركات من خرائط جوجل.');
+      }
+
+      const nextDone: Record<string, boolean> = {};
+      for (const p of places) nextDone[p.placeId] = true;
+      setLocallyImportedPlaceIds((prev) => ({ ...prev, ...nextDone }));
+      await fetchState(true);
+      showNotice(
+        `تم فحص ${data.auditedCount || 0} شركة حقيقية من خرائط جوجل وتجهيز التقارير وعروض Gmail.`
+      );
+    } finally {
+      setImportingPlaceIds((prev) => {
+        const copy = { ...prev };
+        for (const p of places) delete copy[p.placeId];
+        return copy;
+      });
+    }
   };
 
   const handleInstantDiscover = async (e: React.FormEvent) => {
@@ -433,6 +607,30 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {isGmailConnected ? (
+            <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs">
+              <Mail className="w-4 h-4 text-emerald-400" />
+              <span className="text-emerald-300 font-semibold">Gmail متصل:</span>
+              <span dir="ltr" className="text-slate-200 font-mono text-[11px] max-w-[170px] truncate">
+                {gmailUserEmail}
+              </span>
+              <button
+                type="button"
+                onClick={handleDisconnectGmail}
+                title="فصل Gmail"
+                className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <GoogleSignInButton
+              onClick={handleConnectGmail}
+              disabled={isConnectingGmail}
+              label={isConnectingGmail ? 'جاري الربط...' : 'ربط Gmail (Sign in with Google)'}
+            />
+          )}
+
           <button
             type="button"
             onClick={() => onOpenPublicPortal('free_audit')}
@@ -509,7 +707,17 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
 
       {/* Segmented Navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 bg-[#10131d] border border-white/[0.08] rounded-lg">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#10131d] border border-white/[0.08] rounded-lg">
+          <button
+            type="button"
+            onClick={() => setActiveTab('maps')}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+              activeTab === 'maps' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <MapPin className="w-3.5 h-3.5" />
+            <span>سحب حقيقي من Google Maps</span>
+          </button>
           <button
             type="button"
             onClick={() => setActiveTab('leads')}
@@ -517,7 +725,7 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
               activeTab === 'leads' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            العملاء والفحص التلقائي ({stats.total})
+            العملاء والفحص وإرسال Gmail ({stats.total})
           </button>
           <button
             type="button"
@@ -557,6 +765,15 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
           <span>تحديث</span>
         </button>
       </div>
+
+      {/* ==================== TAB 0: REAL GOOGLE MAPS PLACES PROSPECTOR ==================== */}
+      {activeTab === 'maps' && (
+        <GoogleMapsLiveProspector
+          onImportAndAuditPlaces={handleImportAndAuditMapsPlaces}
+          importingPlaceIds={importingPlaceIds}
+          importedPlaceIds={importedPlaceIds}
+        />
+      )}
 
       {/* ==================== TAB 1: DISCOVERED LEADS & LIVE AUDIT ==================== */}
       {activeTab === 'leads' && (
@@ -671,16 +888,29 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
               </div>
             </div>
 
-            {stats.unimported > 0 && (
-              <button
-                type="button"
-                onClick={handleImportAllUnimported}
-                className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              >
-                <UserPlus className="w-4 h-4" />
-                <span>ترحيل {stats.unimported} عميل جديد للـ CRM</span>
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {readyForBatchGmail.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openBatchGmailSend}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>إرسال دفعة عبر Gmail ({readyForBatchGmail.length})</span>
+                </button>
+              )}
+
+              {stats.unimported > 0 && (
+                <button
+                  type="button"
+                  onClick={handleImportAllUnimported}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>ترحيل {stats.unimported} عميل جديد للـ CRM</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Leads Table / List */}
@@ -801,14 +1031,32 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
                       </div>
 
                       {item.auditStatus === 'completed' ? (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenAuditModal(item)}
-                          className="px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600/15 text-blue-300 border border-blue-500/30 hover:bg-blue-600/25 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                        >
-                          <FileSearch className="w-3.5 h-3.5" />
-                          <span>التقرير والرسالة</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAuditModal(item)}
+                            className="px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600/15 text-blue-300 border border-blue-500/30 hover:bg-blue-600/25 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            <FileSearch className="w-3.5 h-3.5" />
+                            <span>التقرير والرسالة</span>
+                          </button>
+
+                          {item.outreachStatus === 'sent' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold whitespace-nowrap">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>أُرسل عبر Gmail</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openSingleGmailSend(item)}
+                              className="px-3 py-2 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>إرسال Gmail</span>
+                            </button>
+                          )}
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1339,22 +1587,25 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
                         <span>{copiedKey === 'email_full' ? 'تم النسخ' : 'نسخ الإيميل + الرابط'}</span>
                       </button>
 
-                      {selectedLeadForModal.email && (
-                        <a
-                          href={`mailto:${encodeURIComponent(selectedLeadForModal.email)}?subject=${encodeURIComponent(
-                            selectedLeadForModal.personalizedEmailSubject || ''
-                          )}&body=${encodeURIComponent(
-                            `${selectedLeadForModal.personalizedEmailBody || ''}${
-                              selectedLeadForModal.auditReportId
-                                ? `\n\nرابط التقرير المجاني:\n${buildShareReportUrl(selectedLeadForModal.auditReportId)}`
-                                : ''
-                            }`
-                          )}`}
-                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5"
+                      {isGmailConnected ? (
+                        <button
+                          type="button"
+                          onClick={() => openSingleGmailSend(selectedLeadForModal)}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 cursor-pointer"
                         >
-                          <Mail className="w-3.5 h-3.5" />
-                          <span>فتح في البريد للإرسال</span>
-                        </a>
+                          <Send className="w-3.5 h-3.5" />
+                          <span>
+                            {selectedLeadForModal.outreachStatus === 'sent'
+                              ? 'إعادة الإرسال عبر Gmail'
+                              : 'إرسال مباشر عبر Gmail'}
+                          </span>
+                        </button>
+                      ) : (
+                        <GoogleSignInButton
+                          onClick={handleConnectGmail}
+                          disabled={isConnectingGmail}
+                          label="ربط Gmail للإرسال"
+                        />
                       )}
                     </div>
                   </div>
@@ -1417,6 +1668,19 @@ export const AutoPilotEngineView: React.FC<AutoPilotEngineViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Mandatory Explicit User Confirmation Modal before Gmail Sending */}
+      <GmailSendConfirmModal
+        isOpen={isGmailModalOpen}
+        senderEmail={gmailUserEmail || ''}
+        drafts={gmailDraftsToConfirm}
+        onClose={() => setIsGmailModalOpen(false)}
+        onEmailSent={handleGmailEmailSent}
+        onAuthExpired={() => {
+          setIsGmailConnected(false);
+          setGmailUserEmail(null);
+        }}
+      />
     </div>
   );
 };

@@ -545,7 +545,8 @@ export interface AutoDiscoveredLead {
   googleMapsUrl: string;
   sourceUrls: { title: string; uri: string }[];
   discoveredAt: string;
-  source: 'autopilot_search' | 'inbound_magnet';
+  source: 'autopilot_search' | 'inbound_magnet' | 'google_maps_live';
+  placeId?: string;
   auditStatus: 'pending' | 'completed' | 'failed';
   auditReportId?: string;
   healthScore?: number;

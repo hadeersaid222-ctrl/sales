@@ -241,6 +241,142 @@ async function startServer() {
     }
   });
 
+  // ==================== Import & Auto-Audit Selected Google Maps Places ====================
+  app.post('/api/autopilot/import-maps-batch', async (req, res) => {
+    const rawPlaces = Array.isArray(req.body?.places) ? req.body.places.slice(0, 8) : [];
+    if (rawPlaces.length === 0) {
+      return res.status(400).json({ error: 'يرجى تحديد شركة واحدة على الأقل للفحص.' });
+    }
+
+    const startedAt = new Date().toISOString();
+    const store = readStore();
+    const existingKeys = new Set<string>();
+    const existingPlaceIds = new Set<string>();
+    for (const l of store.discoveredLeads) {
+      existingKeys.add(normalizeCompanyKey(l.businessName, l.city));
+      if (l.placeId) existingPlaceIds.add(l.placeId);
+    }
+
+    const createdLeads: AutoDiscoveredLead[] = [];
+    const newReports: Record<string, Awaited<ReturnType<typeof generateBusinessAuditReport>>> = {};
+    let auditedCount = 0;
+
+    for (const item of rawPlaces) {
+      const businessName = sanitizeString(item?.businessName, 140);
+      if (!businessName) continue;
+
+      const placeId = sanitizeString(item?.placeId, 120) || undefined;
+      const city = sanitizeString(item?.city, 80) || 'القاهرة';
+      const country = sanitizeString(item?.country, 60) || 'مصر';
+      const category = sanitizeString(item?.category, 100) || 'نشاط تجاري';
+      const address = sanitizeString(item?.formattedAddress, 220) || `${city}، ${country}`;
+
+      const key = normalizeCompanyKey(businessName, city);
+      if ((placeId && existingPlaceIds.has(placeId)) || existingKeys.has(key)) {
+        continue;
+      }
+      existingKeys.add(key);
+      if (placeId) existingPlaceIds.add(placeId);
+
+      let safeWebsite: string | undefined;
+      const rawSite = sanitizeString(item?.websiteUrl, 240);
+      if (rawSite) {
+        try {
+          const parsed = new URL(/^https?:\/\//i.test(rawSite) ? rawSite : `https://${rawSite}`);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            safeWebsite = parsed.toString();
+          }
+        } catch {
+          safeWebsite = undefined;
+        }
+      }
+
+      let safeMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${businessName} ${city}`)}`;
+      const rawMaps = sanitizeString(item?.googleMapsUrl, 300);
+      if (rawMaps) {
+        try {
+          const parsed = new URL(rawMaps);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            safeMapsUrl = parsed.toString();
+          }
+        } catch {
+          // keep fallback search URI
+        }
+      }
+
+      const lead: AutoDiscoveredLead = {
+        id: `maps-${crypto.randomBytes(5).toString('hex')}`,
+        scheduleName: `سحب Google Maps: ${category} (${city})`,
+        businessName,
+        category,
+        city,
+        country,
+        address,
+        websiteUrl: safeWebsite,
+        googleMapsUrl: safeMapsUrl,
+        sourceUrls: [],
+        discoveredAt: new Date().toISOString(),
+        source: 'google_maps_live',
+        placeId,
+        auditStatus: 'pending',
+        importedToCrm: false,
+        outreachStatus: 'new',
+      };
+
+      try {
+        const report = await generateBusinessAuditReport({
+          businessName: lead.businessName,
+          category: lead.category,
+          city: lead.city,
+          country: lead.country,
+          websiteUrl: lead.websiteUrl,
+          source: 'manual',
+        });
+        lead.auditStatus = 'completed';
+        lead.auditReportId = report.id;
+        lead.healthScore = report.healthScore;
+        lead.topIssue = report.criticalIssues[0] || report.summaryAr;
+        lead.recommendedPackage = report.recommendedPackage;
+        lead.personalizedEmailSubject = report.personalizedEmailSubject;
+        lead.personalizedEmailBody = report.personalizedEmailBody;
+        lead.personalizedShortPitch = report.personalizedShortPitch;
+        if (report.technicalCheck?.detectedEmails?.[0]) {
+          lead.email = report.technicalCheck.detectedEmails[0];
+        }
+        newReports[report.id] = report;
+        auditedCount++;
+      } catch (err) {
+        lead.auditStatus = 'failed';
+        console.error('Maps batch audit error:', err);
+      }
+
+      createdLeads.push(lead);
+    }
+
+    if (createdLeads.length > 0) {
+      const latestStore = readStore();
+      latestStore.discoveredLeads = [...createdLeads, ...latestStore.discoveredLeads];
+      Object.assign(latestStore.auditReports, newReports);
+      latestStore.runLogs = [
+        {
+          id: `log-${crypto.randomBytes(4).toString('hex')}`,
+          scheduleName: `سحب وفحص Google Maps (${createdLeads[0].category})`,
+          trigger: 'manual',
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          discoveredCount: createdLeads.length,
+          auditedCount,
+          status: 'success',
+          message: `تم استيراد ${createdLeads.length} شركة حقيقية من خرائط جوجل وفحص ${auditedCount} موقع وتجهيز عروض Gmail.`,
+        },
+        ...latestStore.runLogs,
+      ];
+      writeStore(latestStore);
+    }
+
+    return res.json({ leads: createdLeads, auditedCount });
+  });
+
   // ==================== Lead Audit & Updates ====================
   app.post('/api/autopilot/leads/:id/audit', async (req, res) => {
     const id = sanitizeString(req.params.id, 60);
